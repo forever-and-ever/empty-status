@@ -186,10 +186,6 @@ impl Providers {
             ProviderConfig::Claude | ProviderConfig::Codex => None,
         })
     }
-
-    fn providers(&self) -> impl Iterator<Item = Provider> + '_ {
-        self.0.points().iter().map(ProviderConfig::provider)
-    }
 }
 
 impl Cycle for Providers {
@@ -360,25 +356,10 @@ impl Model {
     }
 
     fn health(&self, sample: &Sample) -> Health {
-        let mut all_missing = true;
-        let mut degraded = false;
-        for provider in self.modes.right().providers() {
-            match self.source_state(sample, provider) {
-                SourceState::Expired => return Health::Error,
-                SourceState::Fresh => all_missing = false,
-                SourceState::Stale => {
-                    all_missing = false;
-                    degraded = true;
-                }
-                SourceState::Missing => degraded = true,
-            }
-        }
-        if all_missing {
-            Health::Error
-        } else if degraded {
-            Health::Degraded
-        } else {
-            Health::Ok
+        match self.source_state(sample, self.modes.right().selected()) {
+            SourceState::Fresh => Health::Ok,
+            SourceState::Stale => Health::Degraded,
+            SourceState::Expired | SourceState::Missing => Health::Error,
         }
     }
 
@@ -1040,7 +1021,7 @@ mod tests {
         render_claude_statusline, sever,
     };
     use crate::{
-        core::Button,
+        core::{Button, Health},
         probe_io::TransportError,
         units::{ProbeError, Reaction},
     };
@@ -1219,6 +1200,64 @@ mod tests {
         }));
         assert!(model.render().body.to_string().contains("5h"));
         assert!(matches!(model.click(Button::Middle), Reaction::Refresh));
+    }
+
+    #[test]
+    fn border_health_belongs_only_to_the_selected_provider() {
+        let providers = Providers::new(vec![
+            ProviderConfig::Claude,
+            ProviderConfig::Codex,
+            ProviderConfig::OpenRouter {
+                token_file: PathBuf::from("/run/secrets/openrouter"),
+            },
+        ]);
+        assert!(providers.is_ok());
+        let Ok(providers) = providers else { return };
+        let model = Model::new(Config {
+            label: "quota".to_owned(),
+            providers,
+            stale_after_sec: 60.0,
+            error_after_sec: 120.0,
+        });
+        assert!(model.is_ok());
+        let Ok(mut model) = model else { return };
+        let now = Utc::now();
+        model.latest = Some(super::Sample {
+            feeds: HashMap::from([
+                (
+                    Provider::Claude,
+                    Ok(Snapshot {
+                        captured_at: now - chrono::Duration::seconds(90),
+                        limits: Vec::new(),
+                    }),
+                ),
+                (Provider::Codex, Err(ProbeError::Unit("severed".to_owned()))),
+                (
+                    Provider::OpenRouter,
+                    Ok(Snapshot {
+                        captured_at: now,
+                        limits: Vec::new(),
+                    }),
+                ),
+            ]),
+        });
+
+        assert_eq!(model.render().health, Health::Degraded);
+        assert!(matches!(model.click(Button::Right), Reaction::Publish(_)));
+        assert_eq!(model.render().health, Health::Error);
+        assert!(matches!(model.click(Button::Right), Reaction::Publish(_)));
+        assert_eq!(model.render().health, Health::Ok);
+
+        let Some(sample) = model.latest.as_mut() else {
+            return;
+        };
+        let Some(Ok(claude)) = sample.feeds.get_mut(&Provider::Claude) else {
+            return;
+        };
+        claude.captured_at = now - chrono::Duration::seconds(180);
+        assert_eq!(model.render().health, Health::Ok);
+        assert!(matches!(model.click(Button::Right), Reaction::Publish(_)));
+        assert_eq!(model.render().health, Health::Error);
     }
 
     #[tokio::test]

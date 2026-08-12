@@ -48,7 +48,9 @@ an optional reset window, a unit-bearing remaining quantity, and an optional
 reset epoch. Claude supplies 5-hour and 1-week percentages, Codex supplies a
 1-week percentage, and OpenRouter supplies an unwindowed U.S.-dollar balance.
 The reset projection renders `no reset` when a provider has no window.
-Middle click requests fresh data without changing either coordinate.
+The border reports only the selected provider: fresh is neutral, stale is
+yellow, and missing or expired is red. Middle click requests fresh data without
+changing either coordinate.
 
 ## State
 
