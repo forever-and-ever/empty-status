@@ -49,6 +49,8 @@ pub struct Config {
     providers: Providers,
     #[serde(default)]
     account_nicknames: HashMap<String, String>,
+    #[serde_inline_default(PathBuf::from("codex"))]
+    codex_binary: PathBuf,
     #[serde_inline_default(1800.0)]
     stale_after_sec: f64,
     #[serde_inline_default(86400.0)]
@@ -109,6 +111,7 @@ enum Window {
 
 #[derive(Debug)]
 pub struct Model {
+    codex_binary: PathBuf,
     account_nicknames: HashMap<String, String>,
     label: String,
     modes: MouseOrbit<Facet, Providers>,
@@ -121,6 +124,7 @@ persist!(Model.modes, orbit);
 
 #[derive(Debug, Clone)]
 pub struct Request {
+    codex_binary: PathBuf,
     account_nicknames: HashMap<String, String>,
     providers: Providers,
 }
@@ -310,6 +314,7 @@ impl Model {
             );
         }
         Ok(Self {
+            codex_binary: config.codex_binary,
             account_nicknames: config.account_nicknames,
             label: config.label,
             modes: MouseOrbit::new(Facet::Remaining, config.providers),
@@ -321,6 +326,7 @@ impl Model {
 
     pub fn request(&self) -> Request {
         Request {
+            codex_binary: self.codex_binary.clone(),
             account_nicknames: self.account_nicknames.clone(),
             providers: self.modes.right().clone(),
         }
@@ -469,7 +475,11 @@ pub async fn probe(request: Request, io: &ProbeIo) -> Reply {
         if codex_enabled {
             Some((
                 Provider::Codex,
-                sever(SOURCE_TIMEOUT, read_codex_quota(&request.account_nicknames)).await,
+                sever(
+                    SOURCE_TIMEOUT,
+                    read_codex_quota(&request.codex_binary, &request.account_nicknames),
+                )
+                .await,
             ))
         } else {
             None
@@ -515,8 +525,8 @@ async fn sever<T>(
         .map_err(|_| ProbeError::Transport(TransportError::Timeout))?
 }
 
-async fn read_codex_quota(nicknames: &HashMap<String, String>) -> Feed {
-    let mut command = Command::new("codex");
+async fn read_codex_quota(binary: &Path, nicknames: &HashMap<String, String>) -> Feed {
+    let mut command = Command::new(binary);
     let _ = command
         .arg("quota")
         .stdin(Stdio::null())
@@ -527,7 +537,11 @@ async fn read_codex_quota(nicknames: &HashMap<String, String>) -> Feed {
         .map_err(|_| ProbeError::Transport(TransportError::Timeout))?
         .map_err(|error| ProbeError::Unit(format!("cannot read Codex quotas: {error}")))?;
     if !output.status.success() {
-        return Err(ProbeError::Unit("codex quota failed".to_owned()));
+        return Err(ProbeError::Unit(format!(
+            "{} quota failed: {}",
+            binary.display(),
+            output.status
+        )));
     }
     if output.stdout.len() > STATUSLINE_LIMIT {
         return Err(ProbeError::Unit(
@@ -1013,6 +1027,7 @@ mod tests {
         assert!(providers.is_ok());
         let Ok(providers) = providers else { return };
         let model = Model::new(Config {
+            codex_binary: PathBuf::from("codex"),
             account_nicknames: HashMap::new(),
             label: "quota".to_owned(),
             providers,
@@ -1108,6 +1123,7 @@ mod tests {
         assert!(providers.is_ok());
         let Ok(providers) = providers else { return };
         let model = Model::new(Config {
+            codex_binary: PathBuf::from("codex"),
             account_nicknames: HashMap::new(),
             label: "quota".to_owned(),
             providers,

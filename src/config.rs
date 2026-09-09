@@ -228,7 +228,7 @@ mod tests {
         let weather = decode_unit(weather).map(|(_, cadence)| cadence);
         let quota = decode_unit(quota).map(|(_, cadence)| cadence);
         assert_eq!(weather.ok(), Some(Duration::from_mins(2)));
-        assert_eq!(quota.ok(), Some(Duration::from_secs(15)));
+        assert_eq!(quota.ok(), Some(Duration::from_secs(10)));
     }
 
     #[test]

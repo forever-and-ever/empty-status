@@ -57,7 +57,7 @@ ping_window = 25
 
 [[units]]
 type = "Quota"
-# Quota probes are clamped to a 15-second minimum.
+# Quota probes are clamped to a 10-second minimum.
 # Left toggles remaining/reset data; right cycles sources; middle refreshes.
 poll_interval = 300.0
 label = "quota"
@@ -72,3 +72,5 @@ error_after_sec = 86400.0
 # Codex 1337 `codex quota` enumerates saved accounts without switching them.
 # Each account gets a weekly [nickname 1w remaining%] box; unmatched emails label themselves.
 account_nicknames = { "primary@example.com" = "main", "secondary@example.com" = "alt" }
+# Set an absolute path when the desktop PATH selects a different Codex build.
+codex_binary = "codex"

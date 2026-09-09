@@ -123,7 +123,7 @@ The reactor itself prevents overlapping polls. Slow or externally expensive
 units have canonical cadence floors:
 
 - Weather: 120 seconds.
-- Quota: 15 seconds.
+- Quota: 10 seconds.
 
 Weather concurrently performs one Open-Meteo forecast request for temperature
 and 2 m relative humidity and one Open-Meteo air-quality request per probe;

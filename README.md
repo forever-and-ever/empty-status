@@ -141,6 +141,7 @@ Codex quota requires Codex 1337's `codex quota` command. It shows a weekly
 login or any conversation's account. Set `account_nicknames` in the Quota unit to
 an email-to-nickname map; unlisted accounts use their email. A failed account
 shows `unavailable` without hiding the others.
+Set `codex_binary` to an absolute path if the desktop PATH selects another build.
 
 ## Interact
 

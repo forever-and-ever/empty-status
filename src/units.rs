@@ -321,7 +321,7 @@ impl Unit {
 
     pub fn canonical_cadence(&self, requested: Duration) -> Duration {
         let floor = match self {
-            Self::Quota(_) => Duration::from_secs(15),
+            Self::Quota(_) => Duration::from_secs(10),
             Self::Weather(_) => Duration::from_mins(2),
             Self::Bat(_)
             | Self::Cpu(_)
