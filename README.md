@@ -136,6 +136,12 @@ Available unit types:
 | `Weather` | Open-Meteo forecast and air-quality APIs |
 | `Wifi` | Linux wireless netlink |
 
+Codex quota requires Codex 1337's `codex quota` command. It shows a weekly
+`[nickname 1w remaining%]` box for each saved account, without changing the active
+login or any conversation's account. Set `account_nicknames` in the Quota unit to
+an email-to-nickname map; unlisted accounts use their email. A failed account
+shows `unavailable` without hiding the others.
+
 ## Interact
 
 Weather uses two independent mouse axes. Left click switches between immediate
@@ -176,7 +182,7 @@ truncated on startup. Missing or corrupt posture never blocks startup.
 
 Weather performs network requests to Open-Meteo. Air-quality values use the
 CAMS ENSEMBLE forecast exposed by Open-Meteo and retain the EPA's U.S. AQI
-category boundaries. Net can spawn `ping`; Quota can invoke Codex app-server,
+category boundaries. Net can spawn `ping`; Quota can invoke `codex quota`,
 read Claude's local status-line cache, and call OpenRouter's authenticated
 credits endpoint. No other unit performs external networking.
 

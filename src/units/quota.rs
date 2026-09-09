@@ -5,18 +5,14 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use reqwest::Url;
-use serde::{Deserialize, Serialize, de, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de};
 use serde_inline_default::serde_inline_default;
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{Child, ChildStdin, ChildStdout, Command},
-    time::timeout,
-};
+use tokio::{process::Command, time::timeout};
 
 use crate::{
     core::{Button, Health, View},
@@ -32,7 +28,6 @@ use crate::{
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(8);
 const CODEX_TIMEOUT: Duration = Duration::from_secs(6);
-const CODEX_ARGS: [&str; 3] = ["app-server", "--listen", "stdio://"];
 const OPENROUTER_CREDITS_ENDPOINT: &str = "https://openrouter.ai/api/v1/credits";
 const TOKEN_LIMIT: usize = 16 * 1024;
 const STATUSLINE_LIMIT: usize = 1 << 20;
@@ -52,6 +47,8 @@ pub struct Config {
     label: String,
     #[serde(default)]
     providers: Providers,
+    #[serde(default)]
+    account_nicknames: HashMap<String, String>,
     #[serde_inline_default(1800.0)]
     stale_after_sec: f64,
     #[serde_inline_default(86400.0)]
@@ -91,6 +88,7 @@ struct Snapshot {
 
 #[derive(Debug)]
 struct Limit {
+    account: Option<String>,
     window: Option<Window>,
     remaining: Quantity,
     resets_at: Option<i64>,
@@ -98,6 +96,7 @@ struct Limit {
 
 #[derive(Debug, Clone, Copy)]
 enum Quantity {
+    Unavailable,
     Percent(u8),
     Dollars { remaining: f64, capacity: f64 },
 }
@@ -110,6 +109,7 @@ enum Window {
 
 #[derive(Debug)]
 pub struct Model {
+    account_nicknames: HashMap<String, String>,
     label: String,
     modes: MouseOrbit<Facet, Providers>,
     stale_after: Duration,
@@ -121,6 +121,7 @@ persist!(Model.modes, orbit);
 
 #[derive(Debug, Clone)]
 pub struct Request {
+    account_nicknames: HashMap<String, String>,
     providers: Providers,
 }
 
@@ -263,6 +264,7 @@ impl Window {
 impl Quantity {
     fn markup(self) -> Markup {
         let (text, percent) = match self {
+            Self::Unavailable => return Markup::text("unavailable").fg(VIOLET),
             Self::Percent(remaining) => (format!("{remaining:>3}%"), f64::from(remaining)),
             Self::Dollars {
                 remaining,
@@ -290,6 +292,13 @@ impl Model {
         if config.label.is_empty() {
             return Err("quota label must not be empty".to_owned());
         }
+        if config
+            .account_nicknames
+            .values()
+            .any(|name| name.trim().is_empty())
+        {
+            return Err("account nicknames must not be empty".to_owned());
+        }
         let stale_after = Duration::try_from_secs_f64(config.stale_after_sec)
             .map_err(|error| format!("stale_after_sec is not a duration: {error}"))?;
         let error_after = Duration::try_from_secs_f64(config.error_after_sec)
@@ -301,6 +310,7 @@ impl Model {
             );
         }
         Ok(Self {
+            account_nicknames: config.account_nicknames,
             label: config.label,
             modes: MouseOrbit::new(Facet::Remaining, config.providers),
             stale_after,
@@ -311,6 +321,7 @@ impl Model {
 
     pub fn request(&self) -> Request {
         Request {
+            account_nicknames: self.account_nicknames.clone(),
             providers: self.modes.right().clone(),
         }
     }
@@ -356,11 +367,25 @@ impl Model {
     }
 
     fn health(&self, sample: &Sample) -> Health {
-        match self.source_state(sample, self.modes.right().selected()) {
+        let health = match self.source_state(sample, self.modes.right().selected()) {
             SourceState::Fresh => Health::Ok,
             SourceState::Stale => Health::Degraded,
             SourceState::Expired | SourceState::Missing => Health::Error,
+        };
+        if let Some(Ok(snapshot)) = sample.feeds.get(&self.modes.right().selected()) {
+            let failed = snapshot
+                .limits
+                .iter()
+                .filter(|limit| matches!(limit.remaining, Quantity::Unavailable))
+                .count();
+            if failed > 0 && failed == snapshot.limits.len() {
+                return Health::Error;
+            }
+            if failed > 0 && matches!(health, Health::Ok) {
+                return Health::Degraded;
+            }
         }
+        health
     }
 
     fn source_state(&self, sample: &Sample, provider: Provider) -> SourceState {
@@ -407,13 +432,21 @@ fn render_snapshot(snapshot: &Snapshot, facet: Facet) -> Markup {
 }
 
 fn render_remaining(limit: &Limit) -> Markup {
+    let account = limit
+        .account
+        .as_ref()
+        .map_or_else(Markup::empty, |name| Markup::text(format!("{name} ")));
     let window = limit.window.map_or_else(Markup::empty, |window| {
         Markup::text(window.label()).fg(GREY) + Markup::text(" ")
     });
-    Markup::bracketed(window + limit.remaining.markup())
+    Markup::bracketed(account + window + limit.remaining.markup())
 }
 
 fn render_reset(limit: &Limit) -> Markup {
+    let account = limit
+        .account
+        .as_ref()
+        .map_or_else(Markup::empty, |name| Markup::text(format!("{name} ")));
     let window = limit.window.map_or("", Window::label);
     let reset = limit
         .resets_at
@@ -422,7 +455,7 @@ fn render_reset(limit: &Limit) -> Markup {
             || Markup::text("--").fg(VIOLET),
             |at| Markup::text(at.format("%a %m-%d %H:%M").to_string()),
         );
-    Markup::bracketed(Markup::text(format!("{window}@")).fg(GREY) + reset)
+    Markup::bracketed(account + Markup::text(format!("{window}@")).fg(GREY) + reset)
 }
 
 pub async fn probe(request: Request, io: &ProbeIo) -> Reply {
@@ -436,7 +469,7 @@ pub async fn probe(request: Request, io: &ProbeIo) -> Reply {
         if codex_enabled {
             Some((
                 Provider::Codex,
-                sever(SOURCE_TIMEOUT, read_codex_quota()).await,
+                sever(SOURCE_TIMEOUT, read_codex_quota(&request.account_nicknames)).await,
             ))
         } else {
             None
@@ -482,228 +515,67 @@ async fn sever<T>(
         .map_err(|_| ProbeError::Transport(TransportError::Timeout))?
 }
 
-async fn read_codex_quota() -> Feed {
+async fn read_codex_quota(nicknames: &HashMap<String, String>) -> Feed {
     let mut command = Command::new("codex");
     let _ = command
-        .args(CODEX_ARGS)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .arg("quota")
+        .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let mut child = command
-        .spawn()
-        .map_err(|error| ProbeError::Unit(format!("cannot start Codex app-server: {error}")))?;
-    let Some(stdin) = child.stdin.take() else {
-        reap(child).await;
-        return Err(ProbeError::Unit("Codex app-server has no stdin".to_owned()));
-    };
-    let Some(stdout) = child.stdout.take() else {
-        reap(child).await;
+    let output = timeout(CODEX_TIMEOUT, command.output())
+        .await
+        .map_err(|_| ProbeError::Transport(TransportError::Timeout))?
+        .map_err(|error| ProbeError::Unit(format!("cannot read Codex quotas: {error}")))?;
+    if !output.status.success() {
+        return Err(ProbeError::Unit("codex quota failed".to_owned()));
+    }
+    if output.stdout.len() > STATUSLINE_LIMIT {
         return Err(ProbeError::Unit(
-            "Codex app-server has no stdout".to_owned(),
+            "Codex quota response exceeds size limit".to_owned(),
         ));
-    };
-    let quota = read_codex_rpc(stdin, stdout).await;
-    reap(child).await;
-    quota
-}
-
-async fn reap(mut child: Child) {
-    let _ = child.start_kill();
-    let _ = timeout(Duration::from_secs(1), child.wait()).await;
-}
-
-async fn read_codex_rpc(stdin: ChildStdin, stdout: ChildStdout) -> Feed {
-    let mut rpc = Rpc::new(stdin, stdout);
-    let _: serde_json::Value = rpc
-        .call(
-            1,
-            "initialize",
-            InitializeParams {
-                client_info: ClientInfo {
-                    name: "empty-status",
-                    version: env!("CARGO_PKG_VERSION"),
-                },
-                capabilities: Capabilities {
-                    experimental_api: true,
-                },
-            },
-        )
-        .await?;
-    let envelope: CodexEnvelope = rpc
-        .call(2, "account/rateLimits/read", EmptyParams {})
-        .await?;
-    envelope.snapshot(Utc::now())
-}
-
-#[derive(Debug)]
-struct Rpc {
-    stdin: ChildStdin,
-    lines: Lines<BufReader<ChildStdout>>,
-}
-
-impl Rpc {
-    fn new(stdin: ChildStdin, stdout: ChildStdout) -> Self {
-        Self {
-            stdin,
-            lines: BufReader::new(stdout).lines(),
-        }
     }
-
-    async fn call<P: Serialize, T: DeserializeOwned>(
-        &mut self,
-        id: u64,
-        method: &str,
-        params: P,
-    ) -> Result<T, ProbeError> {
-        let mut request = serde_json::to_vec(&RpcRequest {
-            jsonrpc: "2.0",
-            id,
-            method,
-            params,
-        })
-        .map_err(|error| ProbeError::Unit(format!("cannot encode Codex RPC: {error}")))?;
-        request.push(b'\n');
-        self.stdin
-            .write_all(&request)
-            .await
-            .map_err(TransportError::from)?;
-        self.stdin.flush().await.map_err(TransportError::from)?;
-
-        let deadline = Instant::now() + CODEX_TIMEOUT;
-        loop {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .ok_or(ProbeError::Transport(TransportError::Timeout))?;
-            let line = match timeout(remaining, self.lines.next_line()).await {
-                Ok(Ok(Some(line))) => line,
-                Ok(Ok(None)) => {
-                    return Err(ProbeError::Unit(
-                        "Codex app-server closed its output".to_owned(),
-                    ));
-                }
-                Ok(Err(error)) => return Err(TransportError::from(error).into()),
-                Err(_) => return Err(ProbeError::Transport(TransportError::Timeout)),
-            };
-            let value = serde_json::from_str::<serde_json::Value>(&line).map_err(|error| {
-                ProbeError::Unit(format!("invalid Codex RPC response: {error}"))
-            })?;
-            if value.get("id").and_then(serde_json::Value::as_u64) != Some(id) {
-                continue;
-            }
-            let response = serde_json::from_value::<RpcResponse<T>>(value).map_err(|error| {
-                ProbeError::Unit(format!("invalid Codex RPC envelope: {error}"))
-            })?;
-            return response.result.ok_or_else(|| {
-                response.error.map_or_else(
-                    || ProbeError::Unit("Codex RPC omitted its result".to_owned()),
-                    |fault| {
-                        ProbeError::Unit(format!("Codex RPC {}: {}", fault.code, fault.message))
-                    },
-                )
-            });
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-struct RpcRequest<'a, P> {
-    jsonrpc: &'static str,
-    id: u64,
-    method: &'a str,
-    params: P,
+    let envelope: CodexEnvelope = serde_json::from_slice(&output.stdout)
+        .map_err(|error| ProbeError::Unit(format!("invalid Codex quota response: {error}")))?;
+    Ok(envelope.snapshot(nicknames, Utc::now()))
 }
 
 #[derive(Debug, Deserialize)]
-struct RpcResponse<T> {
-    result: Option<T>,
-    error: Option<RpcFault>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RpcFault {
-    code: i64,
-    message: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct InitializeParams<'a> {
-    client_info: ClientInfo<'a>,
-    capabilities: Capabilities,
-}
-
-#[derive(Debug, Serialize)]
-struct ClientInfo<'a> {
-    name: &'a str,
-    version: &'a str,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Capabilities {
-    experimental_api: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct EmptyParams {}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct CodexEnvelope {
-    rate_limits: Option<CodexSnapshot>,
-    rate_limits_by_limit_id: Option<HashMap<String, CodexSnapshot>>,
+    accounts: Vec<CodexAccount>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexAccount {
+    id: String,
+    email: Option<String>,
+    remaining_percent: Option<f64>,
+    resets_at: Option<i64>,
 }
 
 impl CodexEnvelope {
-    fn snapshot(&self, captured_at: DateTime<Utc>) -> Feed {
-        let snapshot = self
-            .rate_limits_by_limit_id
-            .as_ref()
-            .and_then(|snapshots| snapshots.get("codex"))
-            .or(self.rate_limits.as_ref())
-            .ok_or_else(|| ProbeError::Unit("Codex returned no rate-limit snapshot".to_owned()))?;
-        let weekly = snapshot
-            .window(7 * 24 * 60)
-            .ok_or_else(|| ProbeError::Unit("Codex returned no weekly rate limit".to_owned()))?;
-        let used = weekly.used_percent.and_then(percent).ok_or_else(|| {
-            ProbeError::Unit("Codex returned an invalid weekly percentage".to_owned())
-        })?;
-        Ok(Snapshot {
+    fn snapshot(self, nicknames: &HashMap<String, String>, captured_at: DateTime<Utc>) -> Snapshot {
+        Snapshot {
             captured_at,
-            limits: vec![Limit {
-                window: Some(Window::Week),
-                remaining: Quantity::Percent(100_u8.saturating_sub(used)),
-                resets_at: weekly.resets_at.and_then(EpochSeconds::integer),
-            }],
-        })
+            limits: self
+                .accounts
+                .into_iter()
+                .map(|account| {
+                    let email = account.email.unwrap_or(account.id);
+                    let name = nicknames.get(&email).cloned().unwrap_or(email);
+                    Limit {
+                        account: Some(name),
+                        window: Some(Window::Week),
+                        remaining: account
+                            .remaining_percent
+                            .and_then(percent)
+                            .map_or(Quantity::Unavailable, Quantity::Percent),
+                        resets_at: account.resets_at,
+                    }
+                })
+                .collect(),
+        }
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct CodexSnapshot {
-    primary: Option<CodexWindow>,
-    secondary: Option<CodexWindow>,
-}
-
-impl CodexSnapshot {
-    fn window(&self, minutes: u64) -> Option<&CodexWindow> {
-        self.primary
-            .iter()
-            .chain(self.secondary.iter())
-            .find(|window| window.window_duration_mins == Some(minutes))
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CodexWindow {
-    #[serde(alias = "window_minutes")]
-    window_duration_mins: Option<u64>,
-    #[serde(alias = "used_percent")]
-    used_percent: Option<f64>,
-    #[serde(alias = "resets_at")]
-    resets_at: Option<EpochSeconds>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -770,6 +642,7 @@ impl OpenRouterEnvelope {
         Ok(Snapshot {
             captured_at,
             limits: vec![Limit {
+                account: None,
                 window: None,
                 remaining: Quantity::Dollars {
                     remaining: credits.total_credits - credits.total_usage,
@@ -873,6 +746,7 @@ impl ClaudeQuota {
         let mut limits = Vec::with_capacity(2);
         if let Some(limit) = self.five_hour.as_ref() {
             limits.push(Limit {
+                account: None,
                 window: Some(Window::FiveHours),
                 remaining: Quantity::Percent(limit.remaining_percent),
                 resets_at: limit.resets_at,
@@ -880,6 +754,7 @@ impl ClaudeQuota {
         }
         if let Some(limit) = self.weekly.as_ref() {
             limits.push(Limit {
+                account: None,
                 window: Some(Window::Week),
                 remaining: Quantity::Percent(limit.remaining_percent),
                 resets_at: limit.resets_at,
@@ -1038,25 +913,41 @@ mod tests {
     }
 
     #[test]
-    fn parses_current_codex_shape() {
-        let raw = r#"{
-            "rateLimits": {"primary": {"usedPercent": 20, "windowDurationMins": 300},
-                           "secondary": {"resetsAt": 1776967090, "usedPercent": 64, "windowDurationMins": 10080}},
-            "rateLimitsByLimitId": {}
-        }"#;
-        let snapshot = serde_json::from_str::<CodexEnvelope>(raw)
-            .map_err(|error| error.to_string())
-            .and_then(|envelope| {
-                envelope
-                    .snapshot(Utc::now())
-                    .map_err(|error| error.to_string())
-            });
-        assert!(snapshot.is_ok());
-        let Ok(snapshot) = snapshot else { return };
+    fn codex_accounts_keep_separate_labels_and_failures() {
+        let raw = r#"{"accounts":[
+            {"id":"a","email":"a@example.com","remainingPercent":73,"resetsAt":1776967090},
+            {"id":"b","email":"b@example.com","remainingPercent":null,"resetsAt":null}
+        ]}"#;
+        let envelope = serde_json::from_str::<CodexEnvelope>(raw);
+        assert!(envelope.is_ok());
+        let Ok(envelope) = envelope else { return };
+        let names = HashMap::from([
+            ("a@example.com".into(), "main".into()),
+            ("b@example.com".into(), "alt".into()),
+        ]);
+        let snapshot = envelope.snapshot(&names, Utc::now());
+        assert_eq!(
+            snapshot
+                .limits
+                .iter()
+                .map(|limit| limit.account.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("main"), Some("alt")]
+        );
         assert!(matches!(
             snapshot.limits[0].remaining,
-            Quantity::Percent(36)
+            Quantity::Percent(73)
         ));
+        assert!(matches!(
+            snapshot.limits[1].remaining,
+            Quantity::Unavailable
+        ));
+        let rendered = super::render_snapshot(&snapshot, Facet::Remaining).to_string();
+        assert!(
+            rendered.contains("main ")
+                && rendered.contains("alt ")
+                && rendered.contains("unavailable")
+        );
     }
 
     #[test]
@@ -1122,6 +1013,7 @@ mod tests {
         assert!(providers.is_ok());
         let Ok(providers) = providers else { return };
         let model = Model::new(Config {
+            account_nicknames: HashMap::new(),
             label: "quota".to_owned(),
             providers,
             stale_after_sec: 60.0,
@@ -1131,6 +1023,7 @@ mod tests {
         let Ok(mut model) = model else { return };
         let now = Utc::now();
         let percent_limit = |window| Limit {
+            account: None,
             window: Some(window),
             remaining: Quantity::Percent(50),
             resets_at: Some(now.timestamp() + 60),
@@ -1159,6 +1052,7 @@ mod tests {
                     Ok(Snapshot {
                         captured_at: now,
                         limits: vec![Limit {
+                            account: None,
                             window: None,
                             remaining: Quantity::Dollars {
                                 remaining: 4.25,
@@ -1214,6 +1108,7 @@ mod tests {
         assert!(providers.is_ok());
         let Ok(providers) = providers else { return };
         let model = Model::new(Config {
+            account_nicknames: HashMap::new(),
             label: "quota".to_owned(),
             providers,
             stale_after_sec: 60.0,

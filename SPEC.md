@@ -44,9 +44,11 @@ Quota instantiates the same product as
 `Facet { Remaining, Resets } × FiniteCycle<Provider>`. Right click traverses
 providers in configuration order; left click changes the projection without
 changing source. Every provider returns the same canonical list of limits:
-an optional reset window, a unit-bearing remaining quantity, and an optional
-reset epoch. Claude supplies 5-hour and 1-week percentages, Codex supplies a
-1-week percentage, and OpenRouter supplies an unwindowed U.S.-dollar balance.
+an optional account label, an optional reset window, a unit-bearing remaining
+quantity, and an optional reset epoch. Claude supplies 5-hour and 1-week
+percentages, Codex supplies a weekly percentage per saved account, and
+OpenRouter supplies an unwindowed U.S.-dollar balance. Account failures remain
+visible without hiding successful accounts.
 The reset projection renders `no reset` when a provider has no window.
 The border reports only the selected provider: fresh is neutral, stale is
 yellow, and missing or expired is red. Middle click requests fresh data without
@@ -129,8 +131,8 @@ there is no second cache or refresh clock. The feeds fail independently, so an
 AQI outage cannot suppress temperature or humidity and a weather-feed outage
 cannot suppress AQI. Net ping mode executes one `ping -c 1 -W 1` child per poll
 and stores only a bounded ring of results.
-Quota probes every configured source concurrently. It invokes Codex app-server
-directly, reads the Claude cache directly, and calls OpenRouter's authenticated
+Quota probes every configured source concurrently. It invokes `codex quota`
+without changing account selection, reads the Claude cache directly, and calls OpenRouter's authenticated
 credits endpoint with a management key read from the configured absolute token
 path. Every source has an independent deadline below the unit deadline, so one
 stalled source cannot suppress its peers. Left and right mode clicks never
