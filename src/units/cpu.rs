@@ -1,7 +1,11 @@
-use std::time::Duration;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use serde::Deserialize;
-use sysinfo::Components;
 
 use crate::{
     core::{Button, View},
@@ -30,17 +34,27 @@ pub struct Config {}
 pub struct Model {
     mode: Mode,
     previous: Option<CpuTimes>,
+    sensors: Sensors,
 }
 
 persist!(Model.mode);
 
-#[derive(Debug, Clone, Copy)]
-pub struct Request;
+#[derive(Debug, Clone)]
+pub struct Request {
+    sensors: Sensors,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Sensors {
+    inputs: Arc<[PathBuf]>,
+    sampled: Option<Instant>,
+    temperature: Option<f64>,
+}
 
 #[derive(Debug)]
 pub struct Sample {
     times: CpuTimes,
-    temperature: Option<f64>,
+    sensors: Sensors,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -54,15 +68,18 @@ struct CpuTimes {
 pub type Reply = Result<Sample, ProbeError>;
 
 impl Model {
-    pub const fn new(_config: Config) -> Self {
+    pub fn new(_config: Config) -> Self {
         Self {
             mode: Mode::Combined,
             previous: None,
+            sensors: Sensors::default(),
         }
     }
 
-    pub const fn request() -> Request {
-        Request
+    pub fn request(&self) -> Request {
+        Request {
+            sensors: self.sensors.clone(),
+        }
     }
 
     pub fn apply(&mut self, reply: Reply) -> View {
@@ -70,6 +87,7 @@ impl Model {
             Ok(sample) => sample,
             Err(error) => return error_view("cpu", error),
         };
+        self.sensors = sample.sensors;
         let Some(previous) = self.previous.replace(sample.times) else {
             return View::loading("cpu");
         };
@@ -98,7 +116,7 @@ impl Model {
                     + Markup::text(format!("{kernel:>3.0}%")).fg(color_by_percent(kernel))
             }
         };
-        let temperature = sample.temperature.map_or_else(
+        let temperature = self.sensors.temperature.map_or_else(
             || Markup::text("unk").fg(VIOLET),
             |value| {
                 Markup::text(format!("{value:>3.0}"))
@@ -121,11 +139,19 @@ impl Model {
     }
 }
 
-pub async fn probe(_request: Request, io: &ProbeIo) -> Reply {
-    let stat = io.read(PROC_STAT).await?;
-    let times = parse_times(&stat)?;
-    let temperature = io.blocking(read_temperature).await?;
-    Ok(Sample { times, temperature })
+pub async fn probe(mut request: Request, io: &ProbeIo) -> Reply {
+    io.blocking(move || {
+        let stat = fs::read(PROC_STAT).map_err(crate::probe_io::TransportError::from)?;
+        let times = parse_times(&stat)?;
+        request
+            .sensors
+            .refresh(Path::new("/sys/class/hwmon"), Instant::now());
+        Ok(Sample {
+            times,
+            sensors: request.sensors,
+        })
+    })
+    .await?
 }
 
 fn parse_times(stat: &[u8]) -> Result<CpuTimes, ProbeError> {
@@ -155,24 +181,96 @@ fn parse_times(stat: &[u8]) -> Result<CpuTimes, ProbeError> {
     })
 }
 
-fn read_temperature() -> Option<f64> {
-    Components::new_with_refreshed_list()
-        .iter()
-        .filter(|component| {
-            component
-                .label()
-                .split_whitespace()
-                .next()
-                .is_some_and(|name| KNOWN_CPU_HWMON_NAMES.contains(&name))
-        })
-        .filter_map(|component| component.temperature())
-        .map(f64::from)
-        .max_by(f64::total_cmp)
+impl Sensors {
+    fn refresh(&mut self, root: &Path, now: Instant) {
+        if self
+            .sampled
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.sampled = Some(now);
+        self.temperature = self.read();
+        if self.temperature.is_none() {
+            self.inputs = fs::read_dir(root)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| entry.path().canonicalize().ok())
+                .filter(|path| {
+                    fs::read_to_string(path.join("name"))
+                        .is_ok_and(|name| KNOWN_CPU_HWMON_NAMES.contains(&name.trim()))
+                })
+                .flat_map(|path| fs::read_dir(path).into_iter().flatten().flatten())
+                .filter(|entry| {
+                    entry.file_name().to_str().is_some_and(|name| {
+                        name.strip_prefix("temp")
+                            .and_then(|name| name.strip_suffix("_input"))
+                            .is_some_and(|number| {
+                                !number.is_empty()
+                                    && number.bytes().all(|byte| byte.is_ascii_digit())
+                            })
+                    })
+                })
+                .map(|entry| entry.path())
+                .filter(|path| read_temperature(path).is_some())
+                .collect();
+            self.temperature = self.read();
+        }
+    }
+
+    fn read(&self) -> Option<f64> {
+        let mut maximum: Option<f64> = None;
+        for path in self.inputs.iter() {
+            let value = read_temperature(path)?;
+            maximum = Some(maximum.map_or(value, |old| old.max(value)));
+        }
+        maximum
+    }
+}
+
+fn read_temperature(path: &Path) -> Option<f64> {
+    let value = fs::read_to_string(path).ok()?.trim().parse::<f64>().ok()? / 1000.0;
+    value.is_finite().then_some(value)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_times;
+    use super::{Sensors, parse_times};
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn sensors_recover_from_disappearance_without_rediscovering_healthy_paths() -> anyhow::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let original = root.path().join("hwmon0");
+        fs::create_dir(&original)?;
+        fs::write(original.join("name"), "coretemp\n")?;
+        fs::write(original.join("temp1_input"), "42000\n")?;
+        let now = Instant::now();
+        let mut sensors = Sensors::default();
+        sensors.refresh(root.path(), now);
+        assert_eq!(sensors.temperature, Some(42.0));
+        // A healthy cache must not need the discovery metadata again.
+        fs::remove_file(original.join("name"))?;
+        fs::write(original.join("temp1_input"), "45000\n")?;
+        sensors.refresh(root.path(), now + Duration::from_secs(1));
+        assert_eq!(sensors.temperature, Some(45.0));
+        fs::remove_dir_all(&original)?;
+        sensors.refresh(root.path(), now + Duration::from_secs(2));
+        assert_eq!(sensors.temperature, None);
+        let replacement = root.path().join("hwmon9");
+        fs::create_dir(&replacement)?;
+        fs::write(replacement.join("name"), "k10temp\n")?;
+        fs::write(replacement.join("temp1_input"), "51000\n")?;
+        fs::write(replacement.join("temp2_input"), "bad\n")?;
+        sensors.refresh(root.path(), now + Duration::from_secs(3));
+        assert_eq!(sensors.temperature, Some(51.0));
+        Ok(())
+    }
 
     #[test]
     fn excludes_guest_counters_from_total() {

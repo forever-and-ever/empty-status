@@ -1,17 +1,23 @@
-use std::time::Duration;
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use serde::Deserialize;
-use sysinfo::{ProcessesToUpdate, System};
+use tokio::time::Instant;
 
 use crate::{
     core::{Button, View},
     display::{color_by_percent, color_by_thresholds},
-    probe_io::ProbeIo,
+    probe_io::{ProbeIo, TransportError},
     render::markup::Markup,
-    units::{ProbeError, Reaction, error_view},
+    units::{Persistent, Posture, ProbeError, Reaction, error_view},
 };
 
 pub const TIMEOUT: Duration = Duration::from_secs(5);
+const INSPECTION: Duration = Duration::from_secs(30);
 
 cycle!(
     enum Mode {
@@ -26,10 +32,27 @@ pub struct Config {}
 
 #[derive(Debug)]
 pub struct Model {
-    mode: Mode,
+    inspection_until: Option<Instant>,
 }
 
-persist!(Model.mode);
+impl Persistent for Model {
+    fn posture(&self) -> Posture {
+        Posture::from_cycle(&if self.inspection_until.is_some() {
+            Mode::WorstProcess
+        } else {
+            Mode::Totals
+        })
+    }
+
+    fn restore(&mut self, posture: &Posture) -> bool {
+        let mut mode = Mode::Totals;
+        if !posture.restore_cycle(&mut mode) {
+            return false;
+        }
+        self.inspection_until = (mode == Mode::WorstProcess).then(|| Instant::now() + INSPECTION);
+        true
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum Request {
@@ -54,13 +77,28 @@ pub type Reply = Result<Sample, ProbeError>;
 
 impl Model {
     pub const fn new(_config: Config) -> Self {
-        Self { mode: Mode::Totals }
+        Self {
+            inspection_until: None,
+        }
     }
 
     pub const fn request(&self) -> Request {
-        match self.mode {
-            Mode::Totals => Request::Totals,
-            Mode::WorstProcess => Request::WorstProcess,
+        match self.inspection_until {
+            None => Request::Totals,
+            Some(_) => Request::WorstProcess,
+        }
+    }
+
+    pub const fn expires_at(&self) -> Option<Instant> {
+        self.inspection_until
+    }
+
+    pub fn expire(&mut self, now: Instant) -> Reaction {
+        if self.inspection_until.is_some_and(|until| until <= now) {
+            self.inspection_until = None;
+            Reaction::refresh()
+        } else {
+            Reaction::inert()
         }
     }
 
@@ -108,48 +146,128 @@ impl Model {
     }
 
     pub fn click(&mut self, _button: Button) -> Reaction {
-        self.mode.advance();
+        self.inspection_until = self
+            .inspection_until
+            .is_none()
+            .then(|| Instant::now() + INSPECTION);
         Reaction::refresh()
     }
 }
 
 pub async fn probe(request: Request, io: &ProbeIo) -> Reply {
-    io.blocking(move || match request {
-        Request::Totals => {
-            let mut system = System::new();
-            system.refresh_memory();
-            Sample::Totals {
-                used_bytes: system.used_memory(),
-                total_bytes: system.total_memory(),
+    io.blocking(move || {
+        let meminfo = fs::read("/proc/meminfo").map_err(TransportError::from)?;
+        let (used_bytes, total_bytes) = memory_totals(&meminfo)?;
+        Ok(match request {
+            Request::Totals => Sample::Totals {
+                used_bytes,
+                total_bytes,
+            },
+            Request::WorstProcess => {
+                let (name, rss_bytes) = worst_process(Path::new("/proc"))?;
+                Sample::WorstProcess {
+                    name,
+                    rss_bytes,
+                    total_bytes,
+                }
             }
-        }
-        Request::WorstProcess => {
-            let mut system = System::new();
-            let _ = system.refresh_processes(ProcessesToUpdate::All, true);
-            system.refresh_memory();
-            let (name, rss_bytes) = system
-                .processes()
-                .values()
-                .map(|process| {
-                    let name = process
-                        .exe()
-                        .and_then(|path| path.file_name())
-                        .unwrap_or_else(|| process.name())
-                        .to_string_lossy()
-                        .into_owned();
-                    (name, process.memory())
-                })
-                .max_by_key(|(_, rss)| *rss)
-                .unwrap_or_else(|| ("?".to_owned(), 0));
-            Sample::WorstProcess {
-                name,
-                rss_bytes,
-                total_bytes: system.total_memory(),
-            }
-        }
+        })
     })
-    .await
-    .map_err(Into::into)
+    .await?
+}
+
+fn memory_totals(meminfo: &[u8]) -> Result<(u64, u64), ProbeError> {
+    let invalid = || ProbeError::Unit("invalid /proc/meminfo".to_owned());
+    let text = std::str::from_utf8(meminfo).map_err(|_| invalid())?;
+    let (mut total, mut available) = (None, None);
+    let (mut reclaimable, mut shared) = (0_u64, 0_u64);
+    for (key, value) in text.lines().filter_map(|line| line.split_once(':')) {
+        if !matches!(
+            key,
+            "MemTotal"
+                | "MemAvailable"
+                | "MemFree"
+                | "Buffers"
+                | "Cached"
+                | "SReclaimable"
+                | "Shmem"
+        ) {
+            continue;
+        }
+        let mut fields = value.split_ascii_whitespace();
+        let bytes = fields
+            .next()
+            .and_then(|value| value.parse::<u64>().ok())
+            .and_then(|value| value.checked_mul(1024))
+            .filter(|_| fields.next() == Some("kB"))
+            .ok_or_else(invalid)?;
+        match key {
+            "MemTotal" => total = Some(bytes),
+            "MemAvailable" => available = Some(bytes),
+            "Shmem" => shared = bytes,
+            _ => reclaimable = reclaimable.saturating_add(bytes),
+        }
+        if total.is_some() && available.is_some() {
+            break;
+        }
+    }
+    let total = total.filter(|total| *total > 0).ok_or_else(invalid)?;
+    // Preserve the old collector's pre-MemAvailable fallback, excluding shared
+    // pages from reclaimable caches. A reported zero is not a missing estimate.
+    let available = available.unwrap_or_else(|| reclaimable.saturating_sub(shared));
+    Ok((total.saturating_sub(available), total))
+}
+
+fn worst_process(root: &Path) -> Result<(String, u64), ProbeError> {
+    let page_size = rustix::param::page_size() as u64;
+    let mut buffer = [0; 256];
+    let mut worst: Option<(PathBuf, u64)> = None;
+    // Membership is volatile. Stream top-level PIDs, never their threads or a
+    // general process inventory. Reuse one buffer; resolve only the winner's name.
+    for entry in fs::read_dir(root).map_err(TransportError::from)?.flatten() {
+        let name = entry.file_name();
+        if !name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let path = entry.path();
+        let rss = (|| {
+            let len = fs::File::open(path.join("statm"))
+                .ok()?
+                .read(&mut buffer)
+                .ok()?;
+            rss_pages(&buffer[..len])?.checked_mul(page_size)
+        })();
+        if let Some(rss) = rss
+            && worst.as_ref().is_none_or(|(_, maximum)| rss > *maximum)
+        {
+            worst = Some((path, rss));
+        }
+    }
+    let Some((path, rss)) = worst else {
+        return Ok(("?".to_owned(), 0));
+    };
+    let name = fs::read_link(path.join("exe"))
+        .ok()
+        .and_then(|exe| {
+            exe.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .or_else(|| {
+            fs::read_to_string(path.join("comm"))
+                .ok()
+                .map(|name| name.trim_end().to_owned())
+        })
+        .unwrap_or_else(|| "?".to_owned());
+    Ok((name, rss))
+}
+
+fn rss_pages(statm: &[u8]) -> Option<u64> {
+    std::str::from_utf8(statm)
+        .ok()?
+        .split_ascii_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 fn percent(part: u64, total: u64) -> f64 {
@@ -157,5 +275,54 @@ fn percent(part: u64, total: u64) -> f64 {
         0.0
     } else {
         part as f64 / total as f64 * 100.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{memory_totals, worst_process};
+    use std::fs;
+
+    #[test]
+    fn totals_use_available_not_free_and_exclude_shared_fallback_pages() -> anyhow::Result<()> {
+        let fallback = "MemTotal: 100 kB\nMemFree: 10 kB\nBuffers: 5 kB\nCached: 20 kB\nSReclaimable: 8 kB\nShmem: 3 kB\nSwapFree: 999 kB\n";
+        for (suffix, used) in [
+            ("", 60),
+            ("MemAvailable: 70 kB\n", 30),
+            ("MemAvailable: 0 kB\n", 100),
+        ] {
+            assert_eq!(
+                memory_totals(format!("{fallback}{suffix}").as_bytes())?,
+                (used * 1024, 100 * 1024)
+            );
+        }
+        assert!(memory_totals(b"MemAvailable: 2 kB\n").is_err());
+        assert!(memory_totals(b"MemTotal: garbage kB\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn census_ranks_resident_pages_without_threads_or_stale_membership() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let process = |pid: &str, statm: &str, name: &str| -> std::io::Result<()> {
+            let path = root.path().join(pid);
+            fs::create_dir_all(&path)?;
+            fs::write(path.join("statm"), statm)?;
+            fs::write(path.join("comm"), name)
+        };
+        process("10", "1000000 4 0 0 0 0 0\n", "large-virtual\n")?;
+        process("11", "100 8 0 0 0 0 0\n", "large-resident\n")?;
+        process("10/task/100", "10000 9000 0 0 0 0 0\n", "thread\n")?;
+        process("12", "", "exited\n")?;
+        let page = rustix::param::page_size() as u64;
+        let result = worst_process(root.path());
+        assert!(
+            matches!(result, Ok((ref name, rss)) if name == "large-resident" && rss == 8 * page)
+        );
+        fs::remove_dir_all(root.path().join("11"))?;
+        process("13", "200 16 0 0 0 0 0\n", "new-process\n")?;
+        let result = worst_process(root.path());
+        assert!(matches!(result, Ok((ref name, rss)) if name == "new-process" && rss == 16 * page));
+        Ok(())
     }
 }

@@ -13,7 +13,8 @@ plugin seams.
    one immediate rerun; repeated clicks cannot create an unbounded queue.
 3. Every probe has a unit-specific timeout. Dropping a subprocess probe kills
    its child.
-4. Unit state changes only in `Model::apply` and `Model::click`.
+4. After startup restoration, unit state changes only in `Model::apply`,
+   `Model::click`, and `Model::expire`.
 5. External data crosses the reducer boundary as a unit-specific `Sample`,
    never as an untyped effect payload.
 6. Pango escaping occurs exactly once, when flat `Markup` runs are formatted.
@@ -24,6 +25,11 @@ plugin seams.
    it cannot reject configuration, create an error slot, or abort the bar.
 
 ## Interaction
+
+Memory's worst-process view is a 30-second inspection, returning automatically
+to totals. A second click returns early; entering again starts a fresh window.
+The deadline is monotonic and process-local. Restoring a saved inspection starts
+a new 30-second window, and expiry persists the return to totals.
 
 `MouseOrbit<L, R>` is the generic product of two cyclic mode axes. Left click
 advances `L`, right click advances `R`, and every other button acts as the
@@ -52,7 +58,8 @@ visible without hiding successful accounts.
 The reset projection renders `no reset` when a provider has no window.
 The border reports only the selected provider: fresh is neutral, stale is
 yellow, and missing or expired is red. Middle click requests fresh data without
-changing either coordinate.
+changing either coordinate. If an identical quota probe is already in flight,
+it satisfies the refresh; its reply and provider cooldowns are not discarded.
 
 ## State
 
@@ -84,7 +91,11 @@ phases:
 - `Cutting`: exactly one probe exists. Each strike carries the slot revision at
   launch; a click that requests fresh data advances the revision.
 
-The reactor scans the small closed slot vector for the earliest deadline. It
+The reactor scans the small closed slot vector for the earliest probe or posture
+expiry deadline. Expiry is independent of polling cadence and in-flight probes;
+it runs before processing a simultaneous completion or click. Like a mode click,
+it invalidates obsolete replies, requests a fresh sample, and persists posture.
+The reactor
 selects among that deadline, one probe completion, and one click line. Probe
 tasks may complete concurrently across slots, but reducers run serially inside
 the reactor. Replies from an obsolete revision are discarded and immediately
@@ -97,6 +108,11 @@ view changes. Changes arriving within ten milliseconds share one frame, so a
 concurrent polling burst does not serialize the same bar once per unit. Blocks
 are reversed at the final boundary, so unit stanzas remain ordered from
 rightmost to leftmost as in the config.
+
+Local polls share a monotonic epoch. Equal cadences stay phase-aligned regardless
+of probe completion order; slow probes skip missed ticks rather than catching up.
+Clicks still request immediate acquisition. Weather remains completion-relative,
+and quota retains its provider-specific cooldown deadlines.
 
 ## Closed algebra
 
@@ -111,6 +127,7 @@ Each unit module defines:
 - `Request`: owned inputs for one probe.
 - `Sample`: the typed fact returned by that probe.
 - `request`, `apply`, and `click`: the unit transition surface.
+- `expires_at` and `expire`, where needed: a timed posture transition.
 - `probe`: the impure adapter that acquires a `Sample`.
 
 `Request::execute` is the sole dispatcher and applies every timeout. Filesystem,
@@ -118,6 +135,11 @@ symlink, HTTP, and blocking-thread operations use the narrow `ProbeIo` adapter.
 Subprocess protocols remain in the unit that owns their concrete types.
 
 ## Resource policy
+
+One current-thread async runtime drives the reactor and concurrent network
+requests. A pool of at most four blocking workers includes stdin and filesystem
+or netlink probes. Cancelling a probe aborts its queued blocking work; an operation
+already running cannot be interrupted, but cannot grow the worker pool.
 
 The reactor itself prevents overlapping polls. Slow or externally expensive
 units have canonical cadence floors:
@@ -131,19 +153,48 @@ there is no second cache or refresh clock. The feeds fail independently, so an
 AQI outage cannot suppress temperature or humidity and a weather-feed outage
 cannot suppress AQI. Net ping mode executes one `ping -c 1 -W 1` child per poll
 and stores only a bounded ring of results.
-Quota probes every configured source concurrently. It invokes `codex quota`
-without changing account selection, reads the Claude cache directly, and calls OpenRouter's authenticated
+Quota probes due sources concurrently. It invokes `codex quota`
+without changing account selection, queries Claude's OAuth account-usage endpoint, and calls OpenRouter's authenticated
 credits endpoint with a management key read from the configured absolute token
 path. Every source has an independent deadline below the unit deadline, so one
 stalled source cannot suppress its peers. Left and right mode clicks never
-trigger I/O; middle click explicitly refreshes all sources.
+trigger I/O; middle click requests a refresh without bypassing provider cooldowns.
+Each provider has its own completion time and failure streak. Healthy sources
+use the configured cadence (60 seconds by default). Failure, including a
+successful CLI response containing unavailable accounts, retries after 10, 20,
+40, 80, 160, 320, then 600 seconds. Success resets the streak. HTTP Retry-After
+(seconds or HTTP date) overrides a shorter client delay. The model supplies the
+earliest provider deadline to the reactor; retries do not poll healthy peers.
+Suppressed or failed feeds retain their last successful snapshot and its
+original acquisition time. Schedules and samples are process-local.
+
+Cache structure, not volatile membership. CPU discovery records canonical
+input paths only for recognized CPU hwmon drivers; cached readings have a
+one-second minimum age. An unreadable input invalidates discovery. Empty or
+missing sensor trees are retried at the temperature cadence, never at load
+cadence. Disk selector resolutions survive successful reads and are resolved
+again on error; reacquisition resets rate history. Diskstat sectors are fixed
+512-byte units. Memory rankings stream top-level `/proc/<pid>/statm` through one
+fixed buffer, scaling resident pages by the OS page size. No process inventory,
+thread walk, CPU counters, or disk activity are collected. Executable names are
+resolved only for the winner, with comm as fallback. Vanished or inaccessible
+processes are skipped; membership is enumerated anew on every sample.
+Memory totals read only `/proc/meminfo`: used is total minus available, retaining
+the old collector's free-plus-reclaimable-minus-shared fallback when the kernel
+lacks `MemAvailable`. No general system inventory is constructed. Network
+bandwidth reads carrier and both byte counters in one blocking operation, with
+cached paths and one stack buffer. Files reopen on each sample so interface
+replacement does not strand cached descriptors; a down carrier skips counters.
 
 The process truncates its single `last.log` on startup. Logging therefore has a
 one-session disk bound rather than an append-only lifetime.
 
-The Claude statusline helper consumes at most one 1 MiB JSON object with an
-incremental boundary scanner, atomically replaces the shared cache, and prints
-a compact quota summary.
+Claude credentials are read from `$CLAUDE_CONFIG_DIR/.credentials.json`, falling
+back to `~/.claude/.credentials.json`. Only the access token and expiry are decoded;
+renewal belongs to Claude Code. The bar sends the bearer token only to the fixed
+Anthropic HTTPS endpoint, with redirects disabled. Session status-line caches
+are never read. Absent usage windows render unavailable rather than fabricated
+remaining quota. No helper binary, subcommand, or build feature is required.
 
 ## Rendering
 
@@ -173,8 +224,9 @@ terminates the bar.
 The root and every unit payload reject unknown keys. `type` and `poll_interval`
 are removed before the remainder is decoded into the selected unit's `Config`,
 which makes strict flattened schemas unnecessary. Poll intervals must be finite
-and positive. Weather and Quota default to 300 seconds; other units default to
-0.333 seconds. Unit constructors validate semantic constraints before a live
+and positive. Weather defaults to 300 seconds, Quota to 60 seconds, and Cpu,
+Disk, and Net to 0.333 seconds; other units default to one second.
+Unit constructors validate semantic constraints before a live
 slot can exist.
 
 `config.example.toml` is the complete normative schema. Any schema change must

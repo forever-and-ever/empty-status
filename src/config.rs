@@ -131,8 +131,10 @@ fn decode_unit(raw: toml::Value) -> Result<(Unit, Duration)> {
 
 fn default_poll_interval(kind: &str) -> f64 {
     match kind {
-        "Quota" | "Weather" => DEFAULT_SLOW_POLL_INTERVAL,
-        _ => DEFAULT_FAST_POLL_INTERVAL,
+        "Quota" => 60.0,
+        "Weather" => DEFAULT_SLOW_POLL_INTERVAL,
+        "Cpu" | "Disk" | "Net" => DEFAULT_FAST_POLL_INTERVAL,
+        _ => 1.0,
     }
 }
 

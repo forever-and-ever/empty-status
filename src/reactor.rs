@@ -8,7 +8,7 @@ use std::{
 use anyhow::Result;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    task::{Id, JoinSet},
+    task::{Id, JoinError, JoinSet},
     time::Instant,
 };
 
@@ -44,9 +44,16 @@ struct Strike {
     revision: u64,
 }
 
+enum Event {
+    Completion(Option<Result<(Id, Reply), JoinError>>),
+    Click(std::io::Result<Option<String>>),
+    Deadline,
+}
+
 #[derive(Debug)]
 pub struct Reactor {
     slots: Vec<Slot>,
+    epoch: Instant,
     padding: u8,
     io: Arc<ProbeIo>,
     strikes: JoinSet<Reply>,
@@ -103,6 +110,7 @@ impl Reactor {
         state.reconcile(postures);
         Self {
             slots,
+            epoch: Instant::now(),
             padding,
             io,
             strikes: JoinSet::new(),
@@ -130,30 +138,36 @@ impl Reactor {
                 (None, Some(frame)) => frame,
                 (None, None) => Instant::now() + Duration::from_hours(24),
             };
-            let changed = tokio::select! {
-                completion = self.strikes.join_next_with_id(), if !self.strikes.is_empty() => {
-                    match completion {
-                        Some(Ok((id, reply))) => {
-                            if let Some(strike) = self.strike_slots.remove(&id) {
-                                self.finish(strike, reply)
-                            } else {
-                                tracing::error!(?id, "probe completion has no slot");
-                                false
-                            }
+            let event = tokio::select! {
+                completion = self.strikes.join_next_with_id(), if !self.strikes.is_empty() => Event::Completion(completion),
+                line = clicks.next_line(), if clicks_open => Event::Click(line),
+                () = tokio::time::sleep_until(deadline) => Event::Deadline,
+            };
+            // Expiry wins ties with clicks and completions: old-mode replies must
+            // not survive the transition, even when their probe was already due.
+            let mut changed = self.expire_due(Instant::now());
+            changed |= match event {
+                Event::Completion(completion) => match completion {
+                    Some(Ok((id, reply))) => {
+                        if let Some(strike) = self.strike_slots.remove(&id) {
+                            self.finish(strike, reply)
+                        } else {
+                            tracing::error!(?id, "probe completion has no slot");
+                            false
                         }
-                        Some(Err(error)) => {
-                            let id = error.id();
-                            if let Some(strike) = self.strike_slots.remove(&id) {
-                                self.fail(strike, &error.to_string())
-                            } else {
-                                tracing::error!(%error, "failed probe task has no slot");
-                                false
-                            }
-                        }
-                        None => false
                     }
-                }
-                line = clicks.next_line(), if clicks_open => {
+                    Some(Err(error)) => {
+                        let id = error.id();
+                        if let Some(strike) = self.strike_slots.remove(&id) {
+                            self.fail(strike, &error.to_string())
+                        } else {
+                            tracing::error!(%error, "failed probe task has no slot");
+                            false
+                        }
+                    }
+                    None => false,
+                },
+                Event::Click(line) => {
                     if let Some(line) = line? {
                         decode_click(&line).is_some_and(|click| self.click(click))
                     } else {
@@ -161,7 +175,7 @@ impl Reactor {
                         false
                     }
                 }
-                () = tokio::time::sleep_until(deadline) => false
+                Event::Deadline => false,
             };
             self.unsheathe_due();
             if changed && frame_due.is_none() {
@@ -186,7 +200,7 @@ impl Reactor {
             let Some(unit) = slot.unit.as_ref() else {
                 continue;
             };
-            let request = unit.request();
+            let request = unit.request(slot.cadence);
             slot.pulse = Some(Pulse::Cutting);
             let io = Arc::clone(&self.io);
             let strike = self.strikes.spawn(request.execute(io));
@@ -221,7 +235,7 @@ impl Reactor {
         let changed = slot.view != view;
         slot.view = view;
         slot.pulse = Some(Pulse::Sheathed {
-            due: Instant::now() + slot.cadence,
+            due: unit.poll_at(self.epoch, Instant::now(), slot.cadence),
         });
         changed
     }
@@ -250,13 +264,32 @@ impl Reactor {
         let Some(index) = self.slots.iter().position(|slot| slot.name == click.name) else {
             return false;
         };
+        self.react(index, |unit| unit.click(click.button()))
+    }
+
+    fn expire_due(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        for index in 0..self.slots.len() {
+            if self.slots[index]
+                .unit
+                .as_ref()
+                .and_then(Unit::expires_at)
+                .is_some_and(|due| due <= now)
+            {
+                changed |= self.react(index, |unit| unit.expire(now));
+            }
+        }
+        changed
+    }
+
+    fn react(&mut self, index: usize, transition: impl FnOnce(&mut Unit) -> Reaction) -> bool {
         let (changed, posture) = {
             let slot = &mut self.slots[index];
             let Some(unit) = slot.unit.as_mut() else {
                 return false;
             };
             let before = unit.posture();
-            let reaction = unit.click(click.button());
+            let reaction = transition(unit);
             let after = unit.posture();
             let posture = (before != after).then_some(after).flatten();
             let changed = match reaction {
@@ -266,8 +299,10 @@ impl Reactor {
                     slot.view = view;
                     changed
                 }
-                Reaction::Refresh => {
-                    slot.revision = slot.revision.wrapping_add(1);
+                Reaction::Refresh | Reaction::Poll => {
+                    if matches!(reaction, Reaction::Refresh) {
+                        slot.revision = slot.revision.wrapping_add(1);
+                    }
                     slot.pulse = slot.pulse.map(|pulse| match pulse {
                         Pulse::Sheathed { .. } => Pulse::Sheathed {
                             due: Instant::now(),
@@ -288,10 +323,16 @@ impl Reactor {
     fn next_deadline(&self) -> Option<Instant> {
         self.slots
             .iter()
-            .filter_map(|slot| match slot.pulse {
-                Some(Pulse::Sheathed { due }) => Some(due),
-                Some(Pulse::Cutting) | None => None,
+            .flat_map(|slot| {
+                [
+                    match slot.pulse {
+                        Some(Pulse::Sheathed { due }) => Some(due),
+                        Some(Pulse::Cutting) | None => None,
+                    },
+                    slot.unit.as_ref().and_then(Unit::expires_at),
+                ]
             })
+            .flatten()
             .min()
     }
 
@@ -349,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn click_decapitates_an_in_flight_old_mode() {
+    fn clicks_invalidate_old_modes_but_coalesce_identical_probes() {
         let Some(unit) = time_unit() else { return };
         let io = ProbeIo::new();
         assert!(io.is_ok());
@@ -383,6 +424,98 @@ mod tests {
             Some(Pulse::Sheathed { .. })
         ));
         assert!(!reactor.slots[0].view.body.to_string().contains("stale"));
+
+        // Discarding an unchanged quota reply would discard its 429 cooldown too.
+        let config = toml::from_str::<crate::units::quota::Config>("");
+        assert!(config.is_ok());
+        let Ok(config) = config else { return };
+        let model = crate::units::quota::Model::new(config);
+        assert!(model.is_ok());
+        let Ok(model) = model else { return };
+        reactor.slots[0].unit = Some(Unit::Quota(model));
+        reactor.slots[0].pulse = Some(Pulse::Cutting);
+        assert!(!reactor.click(I3Click {
+            name: "Time::0".to_owned(),
+            button: 2
+        }));
+        assert_eq!(reactor.slots[0].revision, 1);
+        assert!(reactor.finish(
+            Strike {
+                slot: 0,
+                revision: 1
+            },
+            Reply::Quota(Err(crate::units::ProbeError::Unit("accepted".to_owned()))),
+        ));
+        assert!(reactor.slots[0].view.body.to_string().contains("accepted"));
+    }
+
+    #[test]
+    fn expiry_preempts_slow_polling_and_persists_despite_a_late_reply() -> anyhow::Result<()> {
+        use crate::units::{Request, mem};
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("posture.json");
+        let slot = || {
+            Slot::live(
+                0,
+                "mem".to_owned(),
+                Unit::Mem(mem::Model::new(mem::Config {})),
+                Duration::from_hours(1),
+            )
+        };
+        let mut reactor = Reactor::new(vec![slot()], 0, ProbeIo::new()?, Store::at(path.clone()));
+        assert!(!reactor.click(I3Click {
+            name: "Mem::0".to_owned(),
+            button: 1,
+        }));
+        // Restoring an inspection must rearm its bound, not create a permanent
+        // expensive mode. No wall-clock deadline belongs in advisory state.
+        let restored = Reactor::new(vec![slot()], 0, ProbeIo::new()?, Store::at(path.clone()));
+        let expiry = restored.slots[0]
+            .unit
+            .as_ref()
+            .and_then(Unit::expires_at)
+            .ok_or_else(|| anyhow::anyhow!("restored inspection has no deadline"))?;
+        reactor = restored;
+        reactor.slots[0].pulse = Some(Pulse::Sheathed {
+            due: expiry + Duration::from_hours(1),
+        });
+        assert_eq!(reactor.next_deadline(), Some(expiry));
+        reactor.slots[0].pulse = Some(Pulse::Cutting);
+        assert_eq!(reactor.next_deadline(), Some(expiry));
+        assert!(!reactor.expire_due(expiry));
+        assert!(!reactor.finish(
+            Strike {
+                slot: 0,
+                revision: 0,
+            },
+            Reply::Mem(Ok(mem::Sample::WorstProcess {
+                name: "obsolete".to_owned(),
+                rss_bytes: 1,
+                total_bytes: 2,
+            })),
+        ));
+        assert!(!reactor.slots[0].view.body.to_string().contains("obsolete"));
+        assert!(matches!(
+            reactor.slots[0].pulse,
+            Some(Pulse::Sheathed { .. })
+        ));
+        let restarted = Reactor::new(vec![slot()], 0, ProbeIo::new()?, Store::at(path));
+        assert!(matches!(
+            restarted.slots[0]
+                .unit
+                .as_ref()
+                .map(|unit| unit.request(Duration::from_secs(1))),
+            Some(Request::Mem(mem::Request::Totals))
+        ));
+        assert!(
+            restarted.slots[0]
+                .unit
+                .as_ref()
+                .and_then(Unit::expires_at)
+                .is_none()
+        );
+        Ok(())
     }
 
     #[test]
@@ -413,7 +546,10 @@ mod tests {
             button: 1,
         }));
         assert!(matches!(
-            first.slots[0].unit.as_ref().map(Unit::request),
+            first.slots[0]
+                .unit
+                .as_ref()
+                .map(|unit| unit.request(Duration::from_secs(1))),
             Some(Request::Time(time::Request::Uptime))
         ));
         drop(first);
@@ -436,7 +572,10 @@ mod tests {
             Store::at(path),
         );
         assert!(matches!(
-            restored.slots[0].unit.as_ref().map(Unit::request),
+            restored.slots[0]
+                .unit
+                .as_ref()
+                .map(|unit| unit.request(Duration::from_secs(1))),
             Some(Request::Time(time::Request::Uptime))
         ));
         assert!(fs::remove_dir_all(root).is_ok());

@@ -40,7 +40,3 @@ pub async fn run_bar() -> Result<()> {
     info!("starting empty-status");
     config::load()?.run().await
 }
-
-pub fn run_claude_statusline() -> Result<()> {
-    units::quota::run_claude_statusline()
-}

@@ -18,14 +18,9 @@ cargo install --locked --force --path . --root "$cell/prefix"
 binary=$cell/prefix/bin/empty-status
 companion=$cell/prefix/bin/empty-status-claude-statusline
 test -x "$binary"
-test -x "$companion"
+test ! -e "$companion"
 
 mkdir -p "$cell/home" "$cell/config" "$cell/state"
-printf '%s\n' '{}' >"$cell/claude-statusline.json"
-HOME=$cell/home \
-XDG_CONFIG_HOME=$cell/config \
-XDG_STATE_HOME=$cell/state \
-    "$companion" <"$cell/claude-statusline.json" >"$cell/claude-statusline.out"
 HOME=$cell/home \
 XDG_CONFIG_HOME=$cell/config \
 XDG_STATE_HOME=$cell/state \

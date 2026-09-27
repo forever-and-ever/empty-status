@@ -57,6 +57,7 @@ pub struct Config {
 #[derive(Debug)]
 pub struct Model {
     selector: Selector,
+    resolved: Option<String>,
     label: String,
     read_peak: f64,
     write_peak: f64,
@@ -68,10 +69,13 @@ pub struct Model {
 #[derive(Debug)]
 pub struct Request {
     selector: Selector,
+    resolved: Option<String>,
 }
 
 #[derive(Debug)]
 pub struct Sample {
+    resolved: String,
+    rediscovered: bool,
     captured_at: Instant,
     read_bytes: u64,
     written_bytes: u64,
@@ -133,6 +137,7 @@ impl Model {
         }
         Ok(Self {
             selector: config.selector,
+            resolved: None,
             label,
             read_peak: config.read_peak_ref,
             write_peak: config.write_peak_ref,
@@ -145,14 +150,27 @@ impl Model {
     pub fn request(&self) -> Request {
         Request {
             selector: self.selector.clone(),
+            resolved: self.resolved.clone(),
         }
     }
 
     pub fn apply(&mut self, reply: Reply) -> View {
         let sample = match reply {
             Ok(sample) => sample,
-            Err(error) => return error_view(&format!("disk {}", self.label), error),
+            Err(error) => {
+                self.resolved = None;
+                self.previous = None;
+                self.read_rate.reset();
+                self.write_rate.reset();
+                return error_view(&format!("disk {}", self.label), error);
+            }
         };
+        if sample.rediscovered || self.resolved.as_ref() != Some(&sample.resolved) {
+            self.previous = None;
+            self.read_rate.reset();
+            self.write_rate.reset();
+        }
+        self.resolved = Some(sample.resolved);
         let current = Counters {
             captured_at: sample.captured_at,
             read_bytes: sample.read_bytes,
@@ -185,29 +203,28 @@ impl Model {
 }
 
 pub async fn probe(request: Request, io: &ProbeIo) -> Reply {
+    if let Some(name) = request.resolved
+        && let Ok(sample) = read_stat(name, false, io).await
+    {
+        return Ok(sample);
+    }
     let name = resolve_name(&request.selector, io).await?;
-    let stat_path = format!("{BLOCK_ROOT}/{name}/stat");
-    let sector_size = async {
-        let direct = format!("{BLOCK_ROOT}/{name}/queue/logical_block_size");
-        match io.read(direct).await {
-            Ok(size) => Ok(size),
-            Err(_) => {
-                io.read(format!("{BLOCK_ROOT}/{name}/../queue/logical_block_size"))
-                    .await
-            }
-        }
-    };
-    let (stat, sector_size) = tokio::join!(io.read(stat_path), sector_size);
-    let stat = stat?;
-    let sector_size = parse_u64(&sector_size?)?;
+    read_stat(name, true, io).await
+}
+
+async fn read_stat(resolved: String, rediscovered: bool, io: &ProbeIo) -> Reply {
+    let stat = io.read(format!("{BLOCK_ROOT}/{resolved}/stat")).await?;
     let (read_sectors, written_sectors) = parse_stat(&stat)?;
+    // Linux diskstats counts fixed 512-byte sectors, including on 4Kn devices.
     Ok(Sample {
+        resolved,
+        rediscovered,
         captured_at: Instant::now(),
         read_bytes: read_sectors
-            .checked_mul(sector_size)
+            .checked_mul(512)
             .ok_or_else(|| ProbeError::Unit("disk read counter overflow".to_owned()))?,
         written_bytes: written_sectors
-            .checked_mul(sector_size)
+            .checked_mul(512)
             .ok_or_else(|| ProbeError::Unit("disk write counter overflow".to_owned()))?,
     })
 }
@@ -235,13 +252,6 @@ fn selector_value(selector: &Selector) -> String {
             value.clone()
         }
     }
-}
-
-fn parse_u64(bytes: &[u8]) -> Result<u64, ProbeError> {
-    str::from_utf8(bytes)
-        .ok()
-        .and_then(|text| text.trim().parse().ok())
-        .ok_or_else(|| ProbeError::Unit("invalid disk sector size".to_owned()))
 }
 
 fn parse_stat(bytes: &[u8]) -> Result<(u64, u64), ProbeError> {

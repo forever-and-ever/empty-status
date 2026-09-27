@@ -1,4 +1,4 @@
-# Complete empty-status 5 configuration.
+# Complete empty-status configuration.
 # Units are declared from rightmost to leftmost.
 
 [global]
@@ -21,11 +21,13 @@ format = "%a %b %d %Y - %H:%M"
 
 [[units]]
 type = "Cpu"
+# Load is sampled every 333 ms; cached CPU temperatures no faster than 1 s.
 poll_interval = 0.333
 
 [[units]]
 type = "Mem"
-poll_interval = 0.333
+# Click to inspect the largest resident process; returns to totals after 30 s.
+poll_interval = 1.0
 
 [[units]]
 type = "Disk"
@@ -38,12 +40,12 @@ read_peak_ref = 1500000000.0
 
 [[units]]
 type = "Wifi"
-poll_interval = 0.333
+poll_interval = 1.0
 interface = "wlan0"
 
 [[units]]
 type = "Bat"
-poll_interval = 0.333
+poll_interval = 1.0
 bat_id = 0
 power_smoothing_sec = 2.5
 
@@ -58,8 +60,13 @@ ping_window = 25
 [[units]]
 type = "Quota"
 # Quota probes are clamped to a 10-second minimum.
+# Healthy sources poll every minute by default. Failed sources retry after
+# 10, 20, 40, 80, 160, 320, then 600 seconds; success resets the backoff.
+# HTTP Retry-After can require a longer wait. Sources retry independently.
+# Claude reads $CLAUDE_CONFIG_DIR/.credentials.json (default ~/.claude).
+# Sign in/renew credentials with Claude Code; no status-line helper is needed.
 # Left toggles remaining/reset data; right cycles sources; middle refreshes.
-poll_interval = 300.0
+poll_interval = 60.0
 label = "quota"
 providers = [
   { source = "claude" },

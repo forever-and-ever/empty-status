@@ -13,14 +13,10 @@ def run(argv: list[str]) -> None:
 
 
 def main() -> None:
-    env = os.environ.copy()
-    env.setdefault("CARGO_HOME", ".cargo_home")
     home = os.path.expanduser("~")
     root = os.path.join(home, ".local")
     run(
         [
-            "env",
-            *[f"{k}={v}" for k, v in env.items()],
             "cargo",
             "install",
             "--locked",

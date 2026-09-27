@@ -1,6 +1,7 @@
 use std::{fmt, future::Future, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
 use crate::{
     core::{Button, View},
@@ -234,6 +235,15 @@ impl fmt::Display for ProbeError {
     }
 }
 
+impl std::error::Error for ProbeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Transport(error) => Some(error),
+            Self::Unit(_) => None,
+        }
+    }
+}
+
 impl From<TransportError> for ProbeError {
     fn from(error: TransportError) -> Self {
         Self::Transport(error)
@@ -243,6 +253,9 @@ impl From<TransportError> for ProbeError {
 #[derive(Debug)]
 pub enum Reaction {
     Inert,
+    /// Request a sample without invalidating an identical probe already in flight.
+    Poll,
+    /// Changed probe inputs invalidate any reply already in flight.
     Refresh,
     Publish(View),
 }
@@ -334,14 +347,41 @@ impl Unit {
         requested.max(floor)
     }
 
-    pub fn request(&self) -> Request {
+    pub fn poll_at(&self, epoch: Instant, now: Instant, cadence: Duration) -> Instant {
+        match self {
+            Self::Quota(model) => now + model.poll_after(cadence),
+            Self::Weather(_) => now + cadence,
+            // Local samples share a phase, not a completion-relative delay.
+            // Strictly advance past now: late probes skip ticks, never replay them.
+            _ => {
+                let phase = now.duration_since(epoch).as_nanos() % cadence.as_nanos();
+                now + cadence - Duration::from_nanos(phase as u64)
+            }
+        }
+    }
+
+    pub const fn expires_at(&self) -> Option<Instant> {
+        match self {
+            Self::Mem(model) => model.expires_at(),
+            _ => None,
+        }
+    }
+
+    pub fn expire(&mut self, now: Instant) -> Reaction {
+        match self {
+            Self::Mem(model) => model.expire(now),
+            _ => Reaction::Inert,
+        }
+    }
+
+    pub fn request(&self, cadence: Duration) -> Request {
         match self {
             Self::Bat(model) => Request::Bat(model.request()),
-            Self::Cpu(_) => Request::Cpu(cpu::Model::request()),
+            Self::Cpu(model) => Request::Cpu(model.request()),
             Self::Disk(model) => Request::Disk(model.request()),
             Self::Mem(model) => Request::Mem(model.request()),
             Self::Net(model) => Request::Net(model.request()),
-            Self::Quota(model) => Request::Quota(model.request()),
+            Self::Quota(model) => Request::Quota(model.request(cadence)),
             Self::Time(model) => Request::Time(model.request()),
             Self::Weather(model) => Request::Weather(model.request()),
             Self::Wifi(model) => Request::Wifi(model.request()),
@@ -460,6 +500,34 @@ pub fn positive_duration(name: &str, seconds: f64) -> Result<Duration, String> {
 #[cfg(test)]
 mod tests {
     use super::{Button, Cycle, FiniteCycle, MouseOrbit, Posture};
+
+    #[test]
+    fn local_poll_phase_survives_delays_and_skips_missed_ticks() {
+        use std::time::Duration;
+        use tokio::time::Instant;
+
+        let unit = super::Unit::Mem(super::mem::Model::new(super::mem::Config {}));
+        let epoch = Instant::now();
+        for cadence in [
+            Duration::from_nanos(1),
+            Duration::from_millis(333),
+            Duration::from_secs(1),
+            Duration::from_hours(8766),
+        ] {
+            for multiple in [0, 1, 2, 100] {
+                for offset in [
+                    Duration::ZERO,
+                    cadence / 2,
+                    cadence.saturating_sub(Duration::from_nanos(1)),
+                ] {
+                    let now = epoch + cadence * multiple + offset;
+                    let next = unit.poll_at(epoch, now, cadence);
+                    assert!(next > now && next <= now + cadence);
+                    assert_eq!((next - epoch).as_nanos() % cadence.as_nanos(), 0);
+                }
+            }
+        }
+    }
 
     cycle!(
         enum Bit {

@@ -1,7 +1,11 @@
 use std::{
     collections::VecDeque,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
     process::Stdio,
     str,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -12,7 +16,7 @@ use tokio::process::Command;
 use crate::{
     core::{Button, Health, View},
     display::color_by_thresholds,
-    probe_io::ProbeIo,
+    probe_io::{ProbeIo, TransportError},
     render::{
         color::{GREEN, GREY, ORANGE, VIOLET, YELLOW},
         markup::Markup,
@@ -47,6 +51,7 @@ pub struct Config {
 #[derive(Debug)]
 pub struct Model {
     interface: String,
+    inputs: Arc<[PathBuf; 3]>,
     ping_server: String,
     ping_window: usize,
     mode: Mode,
@@ -60,7 +65,7 @@ persist!(Model.mode);
 
 #[derive(Debug)]
 pub enum Request {
-    Bandwidth { interface: String },
+    Bandwidth { inputs: Arc<[PathBuf; 3]> },
     Ping { server: String },
 }
 
@@ -95,8 +100,13 @@ impl Model {
             return Err("ping_window cannot exceed 1024".to_owned());
         }
         let smoothing = positive_duration("smoothing_window_sec", config.smoothing_window_sec)?;
+        let root = Path::new(NET_ROOT).join(&config.interface);
         Ok(Self {
             interface: config.interface,
+            inputs: Arc::new(
+                ["carrier", "statistics/rx_bytes", "statistics/tx_bytes"]
+                    .map(|leaf| root.join(leaf)),
+            ),
             ping_server: config.ping_server,
             ping_window: config.ping_window,
             mode: Mode::Bandwidth,
@@ -110,7 +120,7 @@ impl Model {
     pub fn request(&self) -> Request {
         match self.mode {
             Mode::Bandwidth => Request::Bandwidth {
-                interface: self.interface.clone(),
+                inputs: Arc::clone(&self.inputs),
             },
             Mode::Ping => Request::Ping {
                 server: self.ping_server.clone(),
@@ -231,25 +241,33 @@ impl Model {
 
 pub async fn probe(request: Request, io: &ProbeIo) -> Reply {
     match request {
-        Request::Bandwidth { interface } => probe_bandwidth(&interface, io).await,
+        Request::Bandwidth { inputs } => io.blocking(move || probe_bandwidth(&inputs)).await?,
         Request::Ping { server } => probe_ping(&server).await.map(Sample::Ping),
     }
 }
 
-async fn probe_bandwidth(interface: &str, io: &ProbeIo) -> Reply {
-    let root = format!("{NET_ROOT}/{interface}");
-    let (carrier, received, transmitted) = tokio::join!(
-        io.read(format!("{root}/carrier")),
-        io.read(format!("{root}/statistics/rx_bytes")),
-        io.read(format!("{root}/statistics/tx_bytes")),
-    );
-    if parse_u64(&carrier?)? == 0 {
+fn probe_bandwidth(inputs: &[PathBuf; 3]) -> Reply {
+    // Sysfs counters are newline-terminated u64s. Paths survive interface
+    // replacement; file descriptors do not. Reopen, reusing only the buffer.
+    let mut buffer = [0; 32];
+    let mut read = |path: &Path| -> Result<u64, ProbeError> {
+        let len = File::open(path)
+            .and_then(|mut file| file.read(&mut buffer))
+            .map_err(TransportError::from)?;
+        let line = buffer[..len]
+            .strip_suffix(b"\n")
+            .ok_or_else(|| ProbeError::Unit("incomplete network counter".to_owned()))?;
+        parse_u64(line)
+    };
+    if read(&inputs[0])? == 0 {
         return Ok(Sample::Down);
     }
+    let received = read(&inputs[1])?;
+    let transmitted = read(&inputs[2])?;
     Ok(Sample::Bandwidth(Counters {
         captured_at: Instant::now(),
-        received: parse_u64(&received?)?,
-        transmitted: parse_u64(&transmitted?)?,
+        received,
+        transmitted,
     }))
 }
 
@@ -312,7 +330,26 @@ fn format_rate(bytes_per_second: f64) -> Markup {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ping;
+    use super::{Sample, parse_ping, probe_bandwidth};
+
+    #[test]
+    fn cached_paths_survive_interface_disappearance_and_replacement() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let inputs = ["carrier", "rx", "tx"].map(|name| root.path().join(name));
+        std::fs::write(&inputs[0], "0\n")?;
+        assert!(matches!(probe_bandwidth(&inputs)?, Sample::Down));
+        std::fs::write(&inputs[0], "1\n")?;
+        assert!(probe_bandwidth(&inputs).is_err());
+        for received in [10, 20] {
+            std::fs::write(&inputs[1], format!("{received}\n"))?;
+            std::fs::write(&inputs[2], "30\n")?;
+            assert!(
+                matches!(probe_bandwidth(&inputs)?, Sample::Bandwidth(c) if c.received == received && c.transmitted == 30)
+            );
+            std::fs::remove_file(&inputs[1])?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn parses_iputils_latency() {

@@ -1,16 +1,15 @@
 use std::{
     collections::HashMap,
-    fmt, fs,
+    fmt,
     future::Future,
-    io::{Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use reqwest::Url;
-use serde::{Deserialize, Serialize, de};
+use serde::{Deserialize, de};
 use serde_inline_default::serde_inline_default;
 use tokio::{process::Command, time::timeout};
 
@@ -30,7 +29,10 @@ const SOURCE_TIMEOUT: Duration = Duration::from_secs(8);
 const CODEX_TIMEOUT: Duration = Duration::from_secs(6);
 const OPENROUTER_CREDITS_ENDPOINT: &str = "https://openrouter.ai/api/v1/credits";
 const TOKEN_LIMIT: usize = 16 * 1024;
-const STATUSLINE_LIMIT: usize = 1 << 20;
+const RESPONSE_LIMIT: usize = 1 << 20;
+const CLAUDE_USAGE_ENDPOINT: &str = "https://api.anthropic.com/api/oauth/usage";
+const RETRY_FIRST: Duration = Duration::from_secs(10);
+const RETRY_MAX: Duration = Duration::from_secs(600);
 
 cycle!(
     enum Facet {
@@ -118,18 +120,62 @@ pub struct Model {
     stale_after: Duration,
     error_after: Duration,
     latest: Option<Sample>,
+    polls: HashMap<Provider, Poll>,
 }
 
 persist!(Model.modes, orbit);
 
 #[derive(Debug, Clone)]
 pub struct Request {
+    cooling: Vec<Provider>,
     codex_binary: PathBuf,
     account_nicknames: HashMap<String, String>,
     providers: Providers,
 }
 
 pub type Reply = Result<Sample, ProbeError>;
+
+#[derive(Debug)]
+struct Poll {
+    completed: Instant,
+    failures: u8,
+    retry: Duration,
+}
+
+impl Poll {
+    fn record(&mut self, feed: &Feed, now: Instant) {
+        self.completed = now;
+        let failed = match feed {
+            Err(_) => true,
+            Ok(snapshot) => snapshot
+                .limits
+                .iter()
+                .any(|limit| matches!(limit.remaining, Quantity::Unavailable)),
+        };
+        if failed {
+            self.failures = self.failures.saturating_add(1).min(7);
+            self.retry = (RETRY_FIRST * (1 << (self.failures - 1))).min(RETRY_MAX);
+            if let Err(ProbeError::Transport(TransportError::RateLimited(delay))) = feed {
+                // Server-directed cooldowns outrank the client's exponential cap.
+                self.retry = self.retry.max(*delay);
+            }
+        } else {
+            self.failures = 0;
+            self.retry = Duration::ZERO;
+        }
+    }
+
+    fn due(&self, cadence: Duration) -> Instant {
+        let delay = if self.failures == 0 {
+            cadence
+        } else {
+            self.retry
+        };
+        self.completed
+            .checked_add(delay)
+            .unwrap_or_else(|| self.completed + RETRY_MAX)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceState {
@@ -321,20 +367,56 @@ impl Model {
             stale_after,
             error_after,
             latest: None,
+            polls: HashMap::new(),
         })
     }
 
-    pub fn request(&self) -> Request {
+    pub fn request(&self, cadence: Duration) -> Request {
+        let now = Instant::now();
         Request {
+            cooling: self
+                .polls
+                .iter()
+                .filter_map(|(provider, poll)| (poll.due(cadence) > now).then_some(*provider))
+                .collect(),
             codex_binary: self.codex_binary.clone(),
             account_nicknames: self.account_nicknames.clone(),
             providers: self.modes.right().clone(),
         }
     }
 
+    pub fn poll_after(&self, cadence: Duration) -> Duration {
+        let now = Instant::now();
+        self.modes
+            .right()
+            .0
+            .points()
+            .iter()
+            .map(|provider| {
+                self.polls
+                    .get(&provider.provider())
+                    .map_or(Duration::ZERO, |poll| {
+                        poll.due(cadence).saturating_duration_since(now)
+                    })
+            })
+            .min()
+            .unwrap_or(cadence)
+    }
+
     pub fn apply(&mut self, reply: Reply) -> View {
         match reply {
             Ok(mut sample) => {
+                let now = Instant::now();
+                for (provider, feed) in &sample.feeds {
+                    self.polls
+                        .entry(*provider)
+                        .or_insert(Poll {
+                            completed: now,
+                            failures: 0,
+                            retry: Duration::ZERO,
+                        })
+                        .record(feed, now);
+                }
                 if let Some(previous) = self.latest.take() {
                     for (provider, feed) in previous.feeds {
                         if feed.is_ok() && !sample.feeds.get(&provider).is_some_and(Result::is_ok) {
@@ -345,13 +427,27 @@ impl Model {
                 self.latest = Some(sample);
                 self.render()
             }
-            Err(error) => error_view(&self.label, error),
+            Err(error) => {
+                // A failed whole probe must not leave already-due sources spinning.
+                let now = Instant::now();
+                for provider in self.modes.right().0.points() {
+                    self.polls
+                        .entry(provider.provider())
+                        .or_insert(Poll {
+                            completed: now,
+                            failures: 0,
+                            retry: Duration::ZERO,
+                        })
+                        .record(&Err(ProbeError::Transport(TransportError::Timeout)), now);
+                }
+                error_view(&self.label, error)
+            }
         }
     }
 
     pub fn click(&mut self, button: Button) -> Reaction {
         match button {
-            Button::Middle => Reaction::refresh(),
+            Button::Middle => Reaction::Poll,
             _ if self.modes.act(button) => Reaction::publish(self.render()),
             _ => Reaction::inert(),
         }
@@ -465,11 +561,14 @@ fn render_reset(limit: &Limit) -> Markup {
 }
 
 pub async fn probe(request: Request, io: &ProbeIo) -> Reply {
-    let codex_enabled = request.providers.contains(Provider::Codex);
-    let claude_enabled = request.providers.contains(Provider::Claude);
+    let codex_enabled =
+        request.providers.contains(Provider::Codex) && !request.cooling.contains(&Provider::Codex);
+    let claude_enabled = request.providers.contains(Provider::Claude)
+        && !request.cooling.contains(&Provider::Claude);
     let openrouter_token = request
         .providers
         .openrouter_token_file()
+        .filter(|_| !request.cooling.contains(&Provider::OpenRouter))
         .map(Path::to_path_buf);
     let codex = async {
         if codex_enabled {
@@ -489,7 +588,7 @@ pub async fn probe(request: Request, io: &ProbeIo) -> Reply {
         if claude_enabled {
             Some((
                 Provider::Claude,
-                sever(SOURCE_TIMEOUT, load_claude_cache(io)).await,
+                sever(SOURCE_TIMEOUT, Box::pin(read_claude_quota(io))).await,
             ))
         } else {
             None
@@ -543,7 +642,7 @@ async fn read_codex_quota(binary: &Path, nicknames: &HashMap<String, String>) ->
             output.status
         )));
     }
-    if output.stdout.len() > STATUSLINE_LIMIT {
+    if output.stdout.len() > RESPONSE_LIMIT {
         return Err(ProbeError::Unit(
             "Codex quota response exceeds size limit".to_owned(),
         ));
@@ -588,23 +687,6 @@ impl CodexEnvelope {
                     }
                 })
                 .collect(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(untagged)]
-enum EpochSeconds {
-    Integer(i64),
-    Float(f64),
-}
-
-impl EpochSeconds {
-    fn integer(self) -> Option<i64> {
-        match self {
-            Self::Integer(value) => Some(value),
-            Self::Float(value) if value.is_finite() => Some(value.round() as i64),
-            Self::Float(_) => None,
         }
     }
 }
@@ -668,150 +750,103 @@ impl OpenRouterEnvelope {
     }
 }
 
-pub fn run_claude_statusline() -> anyhow::Result<()> {
-    let raw = read_statusline_object()?;
-    let payload = serde_json::from_slice::<ClaudePayload>(&raw)?;
-    let quota = payload.quota(Utc::now());
-    if let Some(quota) = quota.as_ref() {
-        write_claude_cache(quota)?;
-    }
-    write!(
-        std::io::stdout().lock(),
-        "{}",
-        render_claude_statusline(quota.as_ref(), &payload)
-    )?;
-    Ok(())
-}
-
-fn read_statusline_object() -> anyhow::Result<Vec<u8>> {
-    let mut input = std::io::stdin().lock();
-    let mut raw = Vec::new();
-    let mut byte = [0_u8; 1];
-    let mut boundary = JsonBoundary::default();
-    while raw.len() < STATUSLINE_LIMIT && input.read(&mut byte)? == 1 {
-        raw.push(byte[0]);
-        if boundary.push(byte[0]) {
-            return Ok(raw);
-        }
-    }
-    anyhow::bail!("Claude statusline input is incomplete or exceeds {STATUSLINE_LIMIT} bytes")
-}
-
-#[derive(Debug, Default)]
-struct JsonBoundary {
-    started: bool,
-    string: bool,
-    escape: bool,
-    depth: usize,
-}
-
-impl JsonBoundary {
-    fn push(&mut self, byte: u8) -> bool {
-        if !self.started {
-            if byte.is_ascii_whitespace() {
-                return false;
-            }
-            if byte == b'{' {
-                self.started = true;
-                self.depth = 1;
-            }
-            return false;
-        }
-        if self.string {
-            if self.escape {
-                self.escape = false;
-            } else if byte == b'\\' {
-                self.escape = true;
-            } else if byte == b'"' {
-                self.string = false;
-            }
-            return false;
-        }
-        match byte {
-            b'"' => self.string = true,
-            b'{' => self.depth += 1,
-            b'}' => {
-                self.depth = self.depth.saturating_sub(1);
-                return self.depth == 0;
-            }
-            _ => {}
-        }
-        false
-    }
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct ClaudeQuota {
-    captured_at: DateTime<Utc>,
-    five_hour: Option<ClaudeLimit>,
-    weekly: Option<ClaudeLimit>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct ClaudeLimit {
-    remaining_percent: u8,
-    resets_at: Option<i64>,
-}
-
-impl ClaudeQuota {
-    fn snapshot(&self) -> Snapshot {
-        let mut limits = Vec::with_capacity(2);
-        if let Some(limit) = self.five_hour.as_ref() {
-            limits.push(Limit {
-                account: None,
-                window: Some(Window::FiveHours),
-                remaining: Quantity::Percent(limit.remaining_percent),
-                resets_at: limit.resets_at,
-            });
-        }
-        if let Some(limit) = self.weekly.as_ref() {
-            limits.push(Limit {
-                account: None,
-                window: Some(Window::Week),
-                remaining: Quantity::Percent(limit.remaining_percent),
-                resets_at: limit.resets_at,
-            });
-        }
-        Snapshot {
-            captured_at: self.captured_at,
-            limits,
-        }
-    }
-}
-
-async fn load_claude_cache(io: &ProbeIo) -> Feed {
-    let path = claude_cache_path()
-        .ok_or_else(|| ProbeError::Unit("HOME and XDG_CACHE_HOME are both unset".to_owned()))?;
-    let body = io.read(path).await?;
-    let quota = serde_json::from_slice::<ClaudeQuota>(&body)
-        .map_err(|error| ProbeError::Unit(format!("invalid Claude quota cache: {error}")))?;
-    if quota.five_hour.is_none() && quota.weekly.is_none() {
+// Read Claude-owned credentials afresh; never race its rotating refresh token.
+async fn read_claude_quota(io: &ProbeIo) -> Feed {
+    let root = nonempty_env_path("CLAUDE_CONFIG_DIR")
+        .or_else(|| nonempty_env_path("HOME").map(|home| home.join(".claude")))
+        .ok_or_else(|| {
+            ProbeError::Unit("Claude credentials directory is unavailable".to_owned())
+        })?;
+    let raw = io.read(root.join(".credentials.json")).await?;
+    if raw.len() > TOKEN_LIMIT {
         return Err(ProbeError::Unit(
-            "Claude quota cache contains no limits".to_owned(),
+            "Claude credentials exceed size limit".to_owned(),
         ));
     }
-    Ok(quota.snapshot())
+    let credentials: ClaudeCredentials = serde_json::from_slice(&raw).map_err(|_| {
+        ProbeError::Unit("invalid Claude credentials; log in with Claude Code".to_owned())
+    })?;
+    let oauth = credentials.claude_ai_oauth;
+    if oauth.access_token.trim().is_empty() || oauth.expires_at <= Utc::now().timestamp_millis() {
+        return Err(ProbeError::Unit(
+            "Claude credentials expired or empty; renew through Claude Code".to_owned(),
+        ));
+    }
+    let url =
+        Url::parse(CLAUDE_USAGE_ENDPOINT).map_err(|error| ProbeError::Unit(error.to_string()))?;
+    let body = io
+        .get_bearer_headers(
+            url,
+            &oauth.access_token,
+            [("anthropic-beta", "oauth-2025-04-20")],
+        )
+        .await?;
+    let usage: ClaudeUsage = serde_json::from_slice(&body)
+        .map_err(|_| ProbeError::Unit("invalid Claude usage response".to_owned()))?;
+    usage.snapshot(Utc::now())
 }
 
-fn write_claude_cache(snapshot: &ClaudeQuota) -> anyhow::Result<()> {
-    let target = claude_cache_path()
-        .ok_or_else(|| anyhow::anyhow!("HOME and XDG_CACHE_HOME are both unset"))?;
-    let parent = target
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("Claude cache path has no parent"))?;
-    fs::create_dir_all(parent)?;
-    let temporary = target.with_extension("json.tmp");
-    fs::write(&temporary, serde_json::to_vec(snapshot)?)?;
-    fs::rename(temporary, target)?;
-    Ok(())
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeCredentials {
+    claude_ai_oauth: ClaudeOauth,
 }
 
-fn claude_cache_path() -> Option<PathBuf> {
-    let root = nonempty_env_path("XDG_CACHE_HOME")
-        .or_else(|| nonempty_env_path("HOME").map(|home| home.join(".cache")))?;
-    Some(root.join("empty-status/claude-rate-limits.json"))
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeOauth {
+    access_token: String,
+    expires_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaudeUsage {
+    five_hour: Option<ClaudeWindow>,
+    seven_day: Option<ClaudeWindow>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaudeWindow {
+    utilization: f64,
+    resets_at: Option<DateTime<Utc>>,
+}
+
+impl ClaudeUsage {
+    fn snapshot(self, captured_at: DateTime<Utc>) -> Feed {
+        let limits = [
+            (Window::FiveHours, self.five_hour),
+            (Window::Week, self.seven_day),
+        ]
+        .into_iter()
+        .map(|(window, usage)| {
+            // An absent window is unknown, never an invented 100% remaining.
+            let remaining = usage
+                .as_ref()
+                .and_then(|limit| percent(limit.utilization))
+                .map_or(Quantity::Unavailable, |used| Quantity::Percent(100 - used));
+            Limit {
+                account: None,
+                window: Some(window),
+                remaining,
+                resets_at: usage
+                    .and_then(|limit| limit.resets_at)
+                    .map(|at| at.timestamp()),
+            }
+        })
+        .collect::<Vec<_>>();
+        if limits
+            .iter()
+            .all(|limit| matches!(limit.remaining, Quantity::Unavailable))
+        {
+            return Err(ProbeError::Unit(
+                "Claude usage response contains no limits".to_owned(),
+            ));
+        }
+        Ok(Snapshot {
+            captured_at,
+            limits,
+        })
+    }
 }
 
 fn nonempty_env_path(name: &str) -> Option<PathBuf> {
@@ -825,95 +860,73 @@ fn percent(value: f64) -> Option<u8> {
         .then(|| value.round().clamp(0.0, 100.0) as u8)
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct ClaudePayload {
-    rate_limits: Option<ClaudeRateLimits>,
-    context_window: Option<ClaudeContextWindow>,
-}
-
-impl ClaudePayload {
-    fn quota(&self, captured_at: DateTime<Utc>) -> Option<ClaudeQuota> {
-        let limits = self.rate_limits.as_ref()?;
-        let five_hour = limits.five_hour.as_ref().and_then(ClaudeWindow::limit);
-        let weekly = limits.seven_day.as_ref().and_then(ClaudeWindow::limit);
-        (five_hour.is_some() || weekly.is_some()).then_some(ClaudeQuota {
-            captured_at,
-            five_hour,
-            weekly,
-        })
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct ClaudeRateLimits {
-    five_hour: Option<ClaudeWindow>,
-    seven_day: Option<ClaudeWindow>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ClaudeWindow {
-    #[serde(alias = "usedPercentage")]
-    used_percentage: Option<f64>,
-    #[serde(alias = "resetsAt")]
-    resets_at: Option<EpochSeconds>,
-}
-
-impl ClaudeWindow {
-    fn limit(&self) -> Option<ClaudeLimit> {
-        let used = percent(self.used_percentage?)?;
-        Some(ClaudeLimit {
-            remaining_percent: 100_u8.saturating_sub(used),
-            resets_at: self.resets_at.and_then(EpochSeconds::integer),
-        })
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct ClaudeContextWindow {
-    #[serde(alias = "remainingPercentage")]
-    remaining_percentage: Option<f64>,
-}
-
-fn render_claude_statusline(quota: Option<&ClaudeQuota>, payload: &ClaudePayload) -> String {
-    if let Some(quota) = quota {
-        let windows = [
-            quota
-                .five_hour
-                .as_ref()
-                .map(|limit| format!("5h {:>3}%", limit.remaining_percent)),
-            quota
-                .weekly
-                .as_ref()
-                .map(|limit| format!("1w {:>3}%", limit.remaining_percent)),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-        return format!("cc {}", windows.join(" "));
-    }
-    payload
-        .context_window
-        .as_ref()
-        .and_then(|context| percent(context.remaining_percentage?))
-        .map_or_else(String::new, |remaining| format!("ctx {remaining:>3}%"))
-}
-
 #[cfg(test)]
 mod tests {
     use std::{collections::HashMap, future, path::PathBuf, time::Duration};
 
     use chrono::Utc;
 
+    use super::ClaudeUsage;
     use super::{
-        ClaudePayload, CodexEnvelope, Config, Facet, JsonBoundary, Limit, Model,
-        OpenRouterEnvelope, Provider, ProviderConfig, Providers, Quantity, Snapshot, Window,
-        render_claude_statusline, sever,
+        CodexEnvelope, Config, Facet, Limit, Model, OpenRouterEnvelope, Provider, ProviderConfig,
+        Providers, Quantity, Snapshot, Window, sever,
     };
     use crate::{
         core::{Button, Health},
         probe_io::TransportError,
         units::{ProbeError, Reaction},
     };
+
+    #[test]
+    fn provider_retries_back_off_independently_and_recover() {
+        use std::time::Instant;
+        let now = Instant::now();
+        let mut failed = super::Poll {
+            completed: now,
+            failures: 0,
+            retry: Duration::ZERO,
+        };
+        let healthy = super::Poll {
+            completed: now,
+            failures: 0,
+            retry: Duration::ZERO,
+        };
+        let cadence = Duration::from_secs(60);
+        for seconds in [10, 20, 40, 80, 160, 320, 600, 600] {
+            failed.record(&Err(ProbeError::Transport(TransportError::Timeout)), now);
+            assert_eq!(failed.due(cadence) - now, Duration::from_secs(seconds));
+            assert_eq!(healthy.due(cadence) - now, cadence);
+        }
+        failed.record(
+            &Err(ProbeError::Transport(TransportError::RateLimited(
+                Duration::from_mins(15),
+            ))),
+            now,
+        );
+        assert_eq!(failed.due(cadence) - now, Duration::from_mins(15));
+        failed.record(
+            &Ok(Snapshot {
+                captured_at: Utc::now(),
+                limits: Vec::new(),
+            }),
+            now,
+        );
+        assert_eq!(failed.due(cadence) - now, cadence);
+        // A CLI may exit zero yet return unavailable accounts: this is still failure.
+        failed.record(
+            &Ok(Snapshot {
+                captured_at: Utc::now(),
+                limits: vec![Limit {
+                    account: None,
+                    window: Some(Window::Week),
+                    remaining: Quantity::Unavailable,
+                    resets_at: None,
+                }],
+            }),
+            now,
+        );
+        assert_eq!(failed.due(cadence) - now, Duration::from_secs(10));
+    }
 
     #[test]
     fn provider_set_rejects_duplicates_and_relative_secrets() {
@@ -985,34 +998,39 @@ mod tests {
     }
 
     #[test]
-    fn boundary_ignores_braces_inside_strings() {
-        let mut boundary = JsonBoundary::default();
-        let input = br#" {"outer":{"text":"not } done"}} trailing"#;
-        let end = input
-            .iter()
-            .position(|byte| boundary.push(*byte))
-            .map(|index| index + 1);
-        assert_eq!(end, Some(32));
-    }
-
-    #[test]
-    fn renders_partial_claude_windows() {
-        let raw = r#"{
-            "rate_limits": {
-                "five_hour": {"used_percentage": 12, "resets_at": 1776733749},
-                "seven_day": {"used_percentage": 37}
-            }
-        }"#;
-        let payload = serde_json::from_str::<ClaudePayload>(raw);
-        assert!(payload.is_ok());
-        let Ok(payload) = payload else { return };
-        let quota = payload.quota(Utc::now());
-        assert_eq!(
-            render_claude_statusline(quota.as_ref(), &payload),
-            "cc 5h  88% 1w  63%"
+    fn claude_usage_keeps_exhausted_and_unknown_windows_distinct() {
+        // Session telemetry omitted exhausted windows; account usage must not hide them.
+        let usage = serde_json::from_str::<ClaudeUsage>(
+            r#"{
+            "five_hour":{"utilization":100,"resets_at":"2026-09-10T18:49:59.997744+00:00"},
+            "seven_day":{"utilization":38,"resets_at":null}
+        }"#,
         );
-        let Some(quota) = quota else { return };
-        assert_eq!(quota.snapshot().limits.len(), 2);
+        assert!(usage.is_ok());
+        let Ok(usage) = usage else { return };
+        let snapshot = usage.snapshot(Utc::now());
+        assert!(snapshot.is_ok());
+        let Ok(snapshot) = snapshot else { return };
+        assert!(matches!(snapshot.limits[0].remaining, Quantity::Percent(0)));
+        assert!(matches!(
+            snapshot.limits[1].remaining,
+            Quantity::Percent(62)
+        ));
+        assert!(snapshot.limits[0].resets_at.is_some());
+        let partial = ClaudeUsage {
+            five_hour: None,
+            seven_day: Some(super::ClaudeWindow {
+                utilization: 38.0,
+                resets_at: None,
+            }),
+        };
+        let snapshot = partial.snapshot(Utc::now());
+        assert!(snapshot.is_ok());
+        let Ok(snapshot) = snapshot else { return };
+        assert!(matches!(
+            snapshot.limits[0].remaining,
+            Quantity::Unavailable
+        ));
     }
 
     #[test]
@@ -1098,7 +1116,9 @@ mod tests {
             feeds: HashMap::from([
                 (
                     Provider::Claude,
-                    Err(ProbeError::Unit("severed".to_owned())),
+                    Err(ProbeError::Transport(TransportError::RateLimited(
+                        Duration::from_secs(300),
+                    ))),
                 ),
                 (Provider::Codex, Err(ProbeError::Unit("severed".to_owned()))),
                 (
@@ -1108,7 +1128,37 @@ mod tests {
             ]),
         }));
         assert!(model.render().body.to_string().contains("5h"));
-        assert!(matches!(model.click(Button::Middle), Reaction::Refresh));
+        assert!(matches!(model.click(Button::Middle), Reaction::Poll));
+        // A repaint or explicit refresh must neither re-age old data nor evade a 429.
+        assert!(
+            model
+                .request(Duration::from_secs(60))
+                .cooling
+                .contains(&Provider::Claude)
+        );
+        assert!(
+            model.polls[&Provider::Claude]
+                .due(Duration::from_secs(60))
+                .duration_since(std::time::Instant::now())
+                > Duration::from_secs(299)
+        );
+        assert!(
+            model
+                .request(Duration::from_secs(60))
+                .cooling
+                .contains(&Provider::Codex)
+        );
+        let _ = model.apply(Ok(super::Sample {
+            feeds: HashMap::new(),
+        }));
+        let Some(Ok(snapshot)) = model
+            .latest
+            .as_ref()
+            .and_then(|sample| sample.feeds.get(&Provider::Claude))
+        else {
+            unreachable!("last successful sample must survive suppression")
+        };
+        assert_eq!(snapshot.captured_at, now);
     }
 
     #[test]
