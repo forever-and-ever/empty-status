@@ -1,24 +1,11 @@
-To save on cost, please read the content of entire files into context at once, and do not churn doing tiny tail/sed/head etc. commands.
-I have modified the agent interface I am using to allow `cat` to return effectively unlimited content.
-When outputting patches make sure you conform the the exact format. "Fake" or "failed" patches are very common for the tiniest error!
+empty_status: i3 status bar
 
-Git policy:
+## gate
+- `python3 scripts/check.py` after edits
+- Completed feature ends with `python3 scripts/install.py` (`cargo install --locked --force --path . --root ~/.local`), so installed binaries match tree
+- Config or schema change: update `config.example.toml` in same change
 
-- Iterating on a feature: keep a single commit by using `git commit --amend` for fixups, so history reads "as if it was right the first time".
-- Standalone bugfix sessions (not tied to a feature commit): keep a single fix commit by amending until done.
-
-Semver policy:
-
-- Any pushed change must update `Cargo.toml` `package.version` and create an annotated tag `vX.Y.Z`.
-- Bugfixes: bump at least `PATCH`. Features: bump at least `MINOR`. Breaking changes: bump `MAJOR`.
-- Do not push commits without a corresponding version bump + tag.
-
-Local workflow helpers:
-
-- `python3 scripts/check.py`
-- `python3 scripts/install.py` (wraps `cargo install --locked --force --path . --root ~/.local`; installs into `~/.local/bin`)
-- Every completed feature must end with `python3 scripts/install.py` so the locally installed binaries match the finished working tree.
-
-Docs policy:
-
-- `config.example.toml` must be updated alongside any config/schema changes.
+## invariants
+- Feature work: one commit, amended for fixups, as if right first time; standalone bugfix session: one fix commit, amended until done
+- Every pushed change bumps `Cargo.toml` `package.version` and adds annotated tag `vX.Y.Z`; never push without both
+- Bugfix bumps at least PATCH, feature at least MINOR, breaking change MAJOR
