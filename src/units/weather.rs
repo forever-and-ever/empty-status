@@ -563,8 +563,7 @@ async fn fetch(url: Url, io: &ProbeIo) -> Result<Vec<u8>, ProbeError> {
 fn open_meteo_url(endpoint: &str, lat: f64, lon: f64, variables: &str) -> Result<Url, String> {
     let mut url =
         Url::parse(endpoint).map_err(|error| format!("invalid Open-Meteo URL: {error}"))?;
-    let _ = url
-        .query_pairs_mut()
+    url.query_pairs_mut()
         .append_pair("latitude", &format!("{lat:.4}"))
         .append_pair("longitude", &format!("{lon:.4}"))
         .append_pair("current", variables)

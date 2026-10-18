@@ -38,7 +38,7 @@ impl SlotIdentity {
     pub fn from_config(raw: &toml::Value) -> Self {
         let mut identity = raw.clone();
         if let Some(table) = identity.as_table_mut() {
-            let _ = table.remove("poll_interval");
+            table.remove("poll_interval");
         }
         let mut hash = FNV_OFFSET;
         for byte in identity.to_string().bytes() {
@@ -70,7 +70,7 @@ impl Store {
     }
 
     pub fn record(&mut self, key: String, posture: Posture) {
-        let _ = self.postures.insert(key, posture);
+        self.postures.insert(key, posture);
         let Some(path) = self.path.as_deref() else {
             return;
         };
@@ -125,7 +125,7 @@ fn load(path: &Path) -> BTreeMap<String, Posture> {
 
 fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    let _ = File::open(path)?
+    File::open(path)?
         .take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_BYTES {

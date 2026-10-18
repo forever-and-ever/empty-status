@@ -104,7 +104,7 @@ impl Reactor {
                 tracing::warn!(slot = %slot.name, "invalid saved posture; using default");
             }
             if let Some(posture) = unit.posture() {
-                let _ = postures.insert(key.clone(), posture);
+                postures.insert(key.clone(), posture);
             }
         }
         state.reconcile(postures);
@@ -204,7 +204,7 @@ impl Reactor {
             slot.pulse = Some(Pulse::Cutting);
             let io = Arc::clone(&self.io);
             let strike = self.strikes.spawn(request.execute(io));
-            let _ = self.strike_slots.insert(
+            self.strike_slots.insert(
                 strike.id(),
                 Strike {
                     slot: slot_index,

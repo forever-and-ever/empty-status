@@ -180,7 +180,7 @@ impl Model {
 
     fn render_ping(&mut self, latency: Option<f64>) -> View {
         if self.pings.len() == self.ping_window {
-            let _ = self.pings.pop_front();
+            self.pings.pop_front();
         }
         self.pings.push_back(latency);
         let prefix = Markup::text(format!(
