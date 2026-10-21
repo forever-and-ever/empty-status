@@ -31,8 +31,8 @@ git tag --points-at HEAD | grep -Fqx "v$version" ||
 git tag -v "v$version" >/dev/null 2>&1 || die "v$version is not a valid signed tag"
 
 python3 scripts/check.py deep
-scripts/audit
-scripts/package
+cargo audit --deny warnings
+cargo package --locked
 scripts/prove-runtime
 
 if [ "$mode" = publish ]; then
