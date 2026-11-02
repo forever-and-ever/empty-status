@@ -22,7 +22,7 @@ publish = ["crates-io"]
 readme = "README.md"
 repository = "https://github.com/forever-and-ever/empty-status"
 rust-version = "1.98.0"
-version = "6.0.0"
+version = "7.0.0"
 
 [workspace.lints.rust]
 elided_lifetimes_in_paths = "deny"

@@ -82,21 +82,8 @@ impl ProbeIo {
     }
 
     pub async fn get_bearer(&self, url: Url, token: &str) -> Result<Vec<u8>, TransportError> {
-        self.get_bearer_headers(url, token, []).await
-    }
-
-    pub async fn get_bearer_headers<const N: usize>(
-        &self,
-        url: Url,
-        token: &str,
-        headers: [(&'static str, &'static str); N],
-    ) -> Result<Vec<u8>, TransportError> {
         tracing::debug!(%url, "authenticated HTTP GET");
-        let mut request = self.client.get(url).bearer_auth(token);
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
-        self.execute(request).await
+        self.execute(self.client.get(url).bearer_auth(token)).await
     }
 
     async fn execute(&self, request: reqwest::RequestBuilder) -> Result<Vec<u8>, TransportError> {

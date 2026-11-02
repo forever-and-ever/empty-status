@@ -47,14 +47,16 @@ a new projection of the cached sample without invalidating or repeating an
 in-flight probe.
 
 Quota instantiates the same product as
-`Facet { Remaining, Resets } × FiniteCycle<Provider>`. Right click traverses
-providers in configuration order; left click changes the projection without
-changing source. Every provider returns the same canonical list of limits:
-an optional account label, an optional reset window, a unit-bearing remaining
-quantity, and an optional reset epoch. Claude supplies 5-hour and 1-week
-percentages, Codex supplies a weekly percentage per saved account, and
-OpenRouter supplies an unwindowed U.S.-dollar balance. Account failures remain
-visible without hiding successful accounts.
+`Facet { Remaining, Resets } × FiniteCycle<Source>`. A source is a declared
+provider with what its read requires: Anthropic or OpenAI with an account
+roster, or OpenRouter with a token file. Right click traverses sources in the
+fixed order anthropic, openai, openrouter; left click changes the projection
+without changing source. Every source returns the same canonical list of
+limits: an optional account label, an optional reset window, a unit-bearing
+remaining quantity, and an optional reset epoch. Anthropic supplies 5-hour and
+1-week percentages per account, OpenAI a weekly percentage per account, and
+OpenRouter an unwindowed U.S.-dollar balance. Account failures remain visible
+without hiding successful accounts.
 The reset projection renders `no reset` when a provider has no window.
 The border reports only the selected provider: fresh is neutral, stale is
 yellow, and missing or expired is red. Middle click requests fresh data without
@@ -66,8 +68,8 @@ it satisfies the refresh; its reply and provider cooldowns are not discarded.
 The reactor persists only interaction posture: the selected point of each
 unit's static cycle or mouse orbit. Samples, probe history, views, cadence, and
 configuration remain outside the state file. Static cycle points are stored by
-the names emitted by `cycle!`; configured quota providers are stored by source
-name rather than ordinal.
+the names emitted by `cycle!`; quota sources are stored by provider key
+(`anthropic`, `openai`, `openrouter`) rather than ordinal.
 
 Posture lives at `$XDG_STATE_HOME/empty-status/posture.json`. The bounded,
 versioned JSON ledger is atomically replaced with mode `0600` after every actual
@@ -153,18 +155,29 @@ there is no second cache or refresh clock. The feeds fail independently, so an
 AQI outage cannot suppress temperature or humidity and a weather-feed outage
 cannot suppress AQI. Net ping mode executes one `ping -c 1 -W 1` child per poll
 and stores only a bounded ring of results.
-Quota probes due sources concurrently. It invokes `codex quota`
-without changing account selection, queries Claude's OAuth account-usage endpoint, and calls OpenRouter's authenticated
+Quota probes due sources concurrently. A subscription source invokes
+`codex quota --provider anthropic|openai` once for every saved account or, given
+a roster, once per listed account with `--account=SELECTOR`. Roster children all
+start before the first is awaited and share one deadline; unlisted accounts are
+never requested. Both forms consume the same account/window schema without
+changing account selection. Subprocess output is bounded to 1 MiB and
+diagnostics to 4 KiB while reading. When every listed read fails, the source
+fails whole and keeps its last snapshot; otherwise an unreadable selector
+renders `unavailable` under its own name. OpenRouter calls its authenticated
 credits endpoint with a management key read from the configured absolute token
-path. Every source has an independent deadline below the unit deadline, so one
+path.
+Every source has an independent deadline below the unit deadline, so one
 stalled source cannot suppress its peers. Left and right mode clicks never
 trigger I/O; middle click requests a refresh without bypassing provider cooldowns.
-Each provider has its own completion time and failure streak. Healthy sources
-use the configured cadence (60 seconds by default). Failure, including a
-successful CLI response containing unavailable accounts, retries after 10, 20,
-40, 80, 160, 320, then 600 seconds. Success resets the streak. HTTP Retry-After
-(seconds or HTTP date) overrides a shorter client delay. The model supplies the
-earliest provider deadline to the reactor; retries do not poll healthy peers.
+Each provider has its own completion time and polling deadline. Healthy sources
+use the configured cadence (60 seconds by default), never earlier than a shared
+cache's next refresh. Subscription account failures use the earliest deadline
+returned by the shared server, with a 10-second floor; no local provider-wide
+backoff suppresses healthy accounts. CLI and OpenRouter failures retry after
+10, 20, 40, 80, 160, 320, then 600 seconds. Success resets the streak. HTTP
+Retry-After (seconds or HTTP date) overrides a shorter client delay. The model
+supplies the earliest provider deadline to the reactor; retries do not poll
+unrelated healthy providers.
 Suppressed or failed feeds retain their last successful snapshot and its
 original acquisition time. Schedules and samples are process-local.
 
@@ -189,12 +202,15 @@ replacement does not strand cached descriptors; a down carrier skips counters.
 The process truncates its single `last.log` on startup. Logging therefore has a
 one-session disk bound rather than an append-only lifetime.
 
-Claude credentials are read from `$CLAUDE_CONFIG_DIR/.credentials.json`, falling
-back to `~/.claude/.credentials.json`. Only the access token and expiry are decoded;
-renewal belongs to Claude Code. The bar sends the bearer token only to the fixed
-Anthropic HTTPS endpoint, with redirects disabled. Session status-line caches
-are never read. Absent usage windows render unavailable rather than fabricated
-remaining quota. No helper binary, subcommand, or build feature is required.
+Codex's shared app-server owns subscription credentials, renewal, account-local
+quota caching, cooldowns, and account nicknames. The bar never reads
+subscription credential files or makes subscription HTTP requests. Both
+adapters preserve each account's `capturedAt`, using the oldest capture for
+provider freshness. Cached values survive account refresh failures with
+degraded health; missing windows render unavailable rather than fabricated
+remaining quota. Labels are Codex's saved nickname, email, or account ID, in
+that order; the bar keeps no names of its own. Session status-line caches are
+never read.
 
 ## Rendering
 

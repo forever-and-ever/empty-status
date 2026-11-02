@@ -426,7 +426,7 @@ mod tests {
         assert!(!reactor.slots[0].view.body.to_string().contains("stale"));
 
         // Discarding an unchanged quota reply would discard its 429 cooldown too.
-        let config = toml::from_str::<crate::units::quota::Config>("");
+        let config = toml::from_str::<crate::units::quota::Config>("anthropic = {}");
         assert!(config.is_ok());
         let Ok(config) = config else { return };
         let model = crate::units::quota::Model::new(config);

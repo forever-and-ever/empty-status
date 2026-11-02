@@ -4,14 +4,18 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     process::Stdio,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use reqwest::Url;
-use serde::{Deserialize, de};
+use serde::Deserialize;
 use serde_inline_default::serde_inline_default;
-use tokio::{process::Command, time::timeout};
+use tokio::{
+    io::AsyncReadExt,
+    process::{Child, Command},
+    time::{Instant, timeout_at},
+};
 
 use crate::{
     core::{Button, Health, View},
@@ -30,7 +34,7 @@ const CODEX_TIMEOUT: Duration = Duration::from_secs(6);
 const OPENROUTER_CREDITS_ENDPOINT: &str = "https://openrouter.ai/api/v1/credits";
 const TOKEN_LIMIT: usize = 16 * 1024;
 const RESPONSE_LIMIT: usize = 1 << 20;
-const CLAUDE_USAGE_ENDPOINT: &str = "https://api.anthropic.com/api/oauth/usage";
+const DIAGNOSTIC_LIMIT: u64 = 4 * 1024;
 const RETRY_FIRST: Duration = Duration::from_secs(10);
 const RETRY_MAX: Duration = Duration::from_secs(600);
 
@@ -41,41 +45,74 @@ cycle!(
     }
 );
 
+/// Every provider table present joins the right-click cycle.
 #[serde_inline_default]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde_inline_default("quota".to_owned())]
     label: String,
-    #[serde(default)]
-    providers: Providers,
-    #[serde(default)]
-    account_nicknames: HashMap<String, String>,
     #[serde_inline_default(PathBuf::from("codex"))]
     codex_binary: PathBuf,
     #[serde_inline_default(1800.0)]
     stale_after_sec: f64,
     #[serde_inline_default(86400.0)]
     error_after_sec: f64,
+    anthropic: Option<Accounts>,
+    openai: Option<Accounts>,
+    openrouter: Option<TokenFile>,
 }
 
+/// Saved Codex accounts a subscription shows, in display order.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(tag = "source", rename_all = "lowercase", deny_unknown_fields)]
-enum ProviderConfig {
-    Claude,
-    Codex,
-    OpenRouter { token_file: PathBuf },
+#[serde(try_from = "AccountsTable")]
+enum Accounts {
+    Every,
+    /// Codex selectors, each a saved nickname, email or account ID.
+    Named(Box<[String]>),
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountsTable {
+    accounts: Option<Vec<String>>,
+}
+
+/// The absolute path of a management key: the bar's working directory is arbitrary.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "OpenRouterTable")]
+struct TokenFile(PathBuf);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenRouterTable {
+    token_file: PathBuf,
+}
+
+/// Who meters a quota; right click cycles the declared ones in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Provider {
-    Claude,
-    Codex,
+    Anthropic,
+    OpenAI,
     OpenRouter,
 }
 
+/// A provider whose saved accounts Codex owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Subscription {
+    Anthropic,
+    OpenAI,
+}
+
+/// A declared provider and what its read requires.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Providers(FiniteCycle<ProviderConfig>);
+enum Source {
+    Subscription(Subscription, Accounts),
+    OpenRouter(TokenFile),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Sources(FiniteCycle<Source>);
 
 #[derive(Debug)]
 pub struct Sample {
@@ -88,6 +125,17 @@ type Feed = Result<Snapshot, ProbeError>;
 struct Snapshot {
     captured_at: DateTime<Utc>,
     limits: Vec<Limit>,
+    refresh: Refresh,
+}
+
+/// When a source may next be read.
+#[derive(Debug, Clone, Copy)]
+enum Refresh {
+    Cadence,
+    /// No earlier than the cadence or the shared cache's next refresh.
+    Deferred(Duration),
+    /// After a failure, once the server's or the client's delay has passed.
+    Retry(Duration),
 }
 
 #[derive(Debug)]
@@ -114,9 +162,8 @@ enum Window {
 #[derive(Debug)]
 pub struct Model {
     codex_binary: PathBuf,
-    account_nicknames: HashMap<String, String>,
     label: String,
-    modes: MouseOrbit<Facet, Providers>,
+    modes: MouseOrbit<Facet, Sources>,
     stale_after: Duration,
     error_after: Duration,
     latest: Option<Sample>,
@@ -127,10 +174,9 @@ persist!(Model.modes, orbit);
 
 #[derive(Debug, Clone)]
 pub struct Request {
-    cooling: Vec<Provider>,
     codex_binary: PathBuf,
-    account_nicknames: HashMap<String, String>,
-    providers: Providers,
+    /// Declared sources whose cooldowns have elapsed.
+    due: Vec<Source>,
 }
 
 pub type Reply = Result<Sample, ProbeError>;
@@ -139,12 +185,28 @@ pub type Reply = Result<Sample, ProbeError>;
 struct Poll {
     completed: Instant,
     failures: u8,
-    retry: Duration,
+    refresh: Refresh,
 }
 
 impl Poll {
+    fn new(completed: Instant) -> Self {
+        Self {
+            completed,
+            failures: 0,
+            refresh: Refresh::Cadence,
+        }
+    }
+
     fn record(&mut self, feed: &Feed, now: Instant) {
         self.completed = now;
+        if let Ok(snapshot) = feed
+            && !matches!(snapshot.refresh, Refresh::Cadence)
+        {
+            // The shared credential owner schedules its accounts independently.
+            self.failures = 0;
+            self.refresh = snapshot.refresh;
+            return;
+        }
         let failed = match feed {
             Err(_) => true,
             Ok(snapshot) => snapshot
@@ -154,22 +216,23 @@ impl Poll {
         };
         if failed {
             self.failures = self.failures.saturating_add(1).min(7);
-            self.retry = (RETRY_FIRST * (1 << (self.failures - 1))).min(RETRY_MAX);
+            let mut retry = (RETRY_FIRST * (1 << (self.failures - 1))).min(RETRY_MAX);
             if let Err(ProbeError::Transport(TransportError::RateLimited(delay))) = feed {
                 // Server-directed cooldowns outrank the client's exponential cap.
-                self.retry = self.retry.max(*delay);
+                retry = retry.max(*delay);
             }
+            self.refresh = Refresh::Retry(retry);
         } else {
             self.failures = 0;
-            self.retry = Duration::ZERO;
+            self.refresh = Refresh::Cadence;
         }
     }
 
     fn due(&self, cadence: Duration) -> Instant {
-        let delay = if self.failures == 0 {
-            cadence
-        } else {
-            self.retry
+        let delay = match self.refresh {
+            Refresh::Cadence => cadence,
+            Refresh::Deferred(delay) => cadence.max(delay),
+            Refresh::Retry(delay) => RETRY_FIRST.max(delay),
         };
         self.completed
             .checked_add(delay)
@@ -185,120 +248,191 @@ enum SourceState {
     Missing,
 }
 
-impl Default for Providers {
-    fn default() -> Self {
-        Self(FiniteCycle::new(
-            ProviderConfig::Claude,
-            [ProviderConfig::Codex],
-        ))
+impl TryFrom<AccountsTable> for Accounts {
+    type Error = &'static str;
+
+    fn try_from(AccountsTable { accounts }: AccountsTable) -> Result<Self, Self::Error> {
+        match accounts {
+            None => Ok(Self::Every),
+            Some(selectors) if selectors.is_empty() => {
+                Err("accounts cannot be empty; omit it to show every saved account")
+            }
+            Some(selectors) if selectors.iter().any(|selector| selector.trim().is_empty()) => {
+                Err("account selectors cannot be blank")
+            }
+            Some(selectors) => Ok(Self::Named(selectors.into())),
+        }
     }
 }
 
-impl Providers {
-    fn new(providers: Vec<ProviderConfig>) -> Result<Self, String> {
-        let mut providers = providers.into_iter();
-        let first = providers
-            .next()
-            .ok_or_else(|| "quota provider set cannot be empty".to_owned())?;
-        let cycle = FiniteCycle::new(first, providers);
-        for (index, provider) in cycle.points().iter().enumerate() {
-            if cycle.points()[..index]
-                .iter()
-                .any(|other| other.provider() == provider.provider())
-            {
-                return Err(format!(
-                    "duplicate quota provider `{}`",
-                    provider.provider()
-                ));
-            }
-            if let ProviderConfig::OpenRouter { token_file } = provider
-                && !token_file.is_absolute()
-            {
-                return Err("OpenRouter token_file must be an absolute path".to_owned());
-            }
+impl TryFrom<OpenRouterTable> for TokenFile {
+    type Error = &'static str;
+
+    fn try_from(OpenRouterTable { token_file }: OpenRouterTable) -> Result<Self, Self::Error> {
+        if token_file.is_absolute() {
+            Ok(Self(token_file))
+        } else {
+            Err("OpenRouter token_file must be an absolute path")
         }
-        Ok(Self(cycle))
+    }
+}
+
+impl Sources {
+    fn new(sources: impl IntoIterator<Item = Source>) -> Result<Self, &'static str> {
+        let mut sources = sources.into_iter();
+        let first = sources
+            .next()
+            .ok_or("declare at least one quota provider: anthropic, openai or openrouter")?;
+        Ok(Self(FiniteCycle::new(first, sources)))
     }
 
     fn selected(&self) -> Provider {
         self.0.focus().provider()
     }
-
-    fn contains(&self, provider: Provider) -> bool {
-        self.0
-            .points()
-            .iter()
-            .any(|configured| configured.provider() == provider)
-    }
-
-    fn openrouter_token_file(&self) -> Option<&Path> {
-        self.0.points().iter().find_map(|provider| match provider {
-            ProviderConfig::OpenRouter { token_file } => Some(token_file.as_path()),
-            ProviderConfig::Claude | ProviderConfig::Codex => None,
-        })
-    }
 }
 
-impl Cycle for Providers {
+impl Cycle for Sources {
     fn advance(&mut self) {
         self.0.advance();
     }
 }
 
-impl RestorableCycle for Providers {
+impl RestorableCycle for Sources {
     fn point(&self) -> &'static str {
         self.selected().key()
     }
 
     fn seek(&mut self, point: &str) -> bool {
-        self.0.seek(|provider| provider.provider().key() == point)
+        self.0.seek(|source| source.provider().key() == point)
     }
 }
 
-impl<'de> Deserialize<'de> for Providers {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: de::Deserializer<'de>,
-    {
-        Self::new(Vec::<ProviderConfig>::deserialize(deserializer)?).map_err(de::Error::custom)
-    }
-}
-
-impl ProviderConfig {
+impl Source {
     const fn provider(&self) -> Provider {
         match self {
-            Self::Claude => Provider::Claude,
-            Self::Codex => Provider::Codex,
-            Self::OpenRouter { .. } => Provider::OpenRouter,
+            Self::Subscription(subscription, _) => subscription.provider(),
+            Self::OpenRouter(_) => Provider::OpenRouter,
+        }
+    }
+
+    async fn read(&self, codex_binary: &Path, io: &ProbeIo) -> Feed {
+        match self {
+            Self::Subscription(subscription, accounts) => {
+                read_subscription(codex_binary, *subscription, accounts).await
+            }
+            Self::OpenRouter(TokenFile(token_file)) => read_openrouter(token_file, io).await,
         }
     }
 }
 
 impl fmt::Display for Provider {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::OpenRouter => "openrouter",
-        })
+        formatter.write_str(self.key())
     }
 }
 
 impl Provider {
+    /// Configuration key, posture point and Codex `--provider` value.
     const fn key(self) -> &'static str {
         match self {
-            Self::Claude => "Claude",
-            Self::Codex => "Codex",
-            Self::OpenRouter => "OpenRouter",
+            Self::Anthropic => "anthropic",
+            Self::OpenAI => "openai",
+            Self::OpenRouter => "openrouter",
         }
     }
 
     const fn sigil(self) -> &'static str {
         match self {
-            Self::Claude => "cc",
-            Self::Codex => "cx",
+            Self::Anthropic => "cc",
+            Self::OpenAI => "cx",
             Self::OpenRouter => "or",
         }
+    }
+}
+
+impl Subscription {
+    const fn provider(self) -> Provider {
+        match self {
+            Self::Anthropic => Provider::Anthropic,
+            Self::OpenAI => Provider::OpenAI,
+        }
+    }
+
+    /// Windows the bar shows per account.
+    const fn windows(self) -> &'static [Window] {
+        match self {
+            Self::Anthropic => &[Window::FiveHours, Window::Week],
+            Self::OpenAI => &[Window::Week],
+        }
+    }
+
+    fn snapshot(self, reads: Vec<Read<'_>>, now: DateTime<Utc>) -> Feed {
+        let windows = self.windows();
+        let mut limits = Vec::with_capacity(reads.len() * windows.len());
+        let (mut captured_at, mut refresh_after, mut outage) = (None, None, None);
+        let mut failed = false;
+        for read in reads {
+            let account = match read {
+                Ok(account) => account,
+                Err((selector, error)) => {
+                    tracing::warn!(provider = %self.provider(), selector, %error, "quota account unreadable");
+                    failed = true;
+                    outage = outage.or(Some(error));
+                    limits.extend(windows.iter().map(|&window| Limit {
+                        account: Some(selector.to_owned()),
+                        window: Some(window),
+                        remaining: Quantity::Unavailable,
+                        resets_at: None,
+                    }));
+                    continue;
+                }
+            };
+            let captured = account
+                .captured_at
+                .map(|epoch| {
+                    Utc.timestamp_opt(epoch, 0).single().ok_or_else(|| {
+                        ProbeError::Unit("invalid subscription quota capture timestamp".to_owned())
+                    })
+                })
+                .transpose()?;
+            captured_at = captured_at.into_iter().chain(captured).min();
+            refresh_after = refresh_after
+                .into_iter()
+                .chain([Duration::from_secs(account.retry_after_sec)])
+                .min();
+            failed |= account.error.is_some();
+            for &window in windows {
+                let usage = account.window(window);
+                let remaining = usage
+                    .and_then(|usage| percent(usage.remaining_percent))
+                    .map_or(Quantity::Unavailable, Quantity::Percent);
+                if captured.is_none() && !matches!(remaining, Quantity::Unavailable) {
+                    return Err(ProbeError::Unit(
+                        "subscription quota has no capture timestamp".to_owned(),
+                    ));
+                }
+                failed |= matches!(remaining, Quantity::Unavailable);
+                limits.push(Limit {
+                    account: Some(account.label().to_owned()),
+                    window: Some(window),
+                    remaining,
+                    resets_at: usage.and_then(|usage| usage.resets_at),
+                });
+            }
+        }
+        let refresh = match (refresh_after, outage) {
+            // Every read failed, as in a shared-server outage: keep the last snapshot.
+            (None, Some(error)) => return Err(error),
+            (Some(delay), _) if failed => Refresh::Retry(delay),
+            (Some(delay), _) => Refresh::Deferred(delay),
+            (None, None) => Refresh::Cadence,
+        };
+        Ok(Snapshot {
+            // A cache read is not a new acquisition of its retained quota.
+            captured_at: captured_at.unwrap_or(now),
+            limits,
+            refresh,
+        })
     }
 }
 
@@ -339,19 +473,21 @@ impl Quantity {
 
 impl Model {
     pub fn new(config: Config) -> Result<Self, String> {
-        if config.label.is_empty() {
+        let Config {
+            label,
+            codex_binary,
+            stale_after_sec,
+            error_after_sec,
+            anthropic,
+            openai,
+            openrouter,
+        } = config;
+        if label.is_empty() {
             return Err("quota label must not be empty".to_owned());
         }
-        if config
-            .account_nicknames
-            .values()
-            .any(|name| name.trim().is_empty())
-        {
-            return Err("account nicknames must not be empty".to_owned());
-        }
-        let stale_after = Duration::try_from_secs_f64(config.stale_after_sec)
+        let stale_after = Duration::try_from_secs_f64(stale_after_sec)
             .map_err(|error| format!("stale_after_sec is not a duration: {error}"))?;
-        let error_after = Duration::try_from_secs_f64(config.error_after_sec)
+        let error_after = Duration::try_from_secs_f64(error_after_sec)
             .map_err(|error| format!("error_after_sec is not a duration: {error}"))?;
         if error_after <= stale_after {
             return Err(
@@ -359,11 +495,19 @@ impl Model {
                     .to_owned(),
             );
         }
+        let sources = Sources::new(
+            [
+                anthropic.map(|accounts| Source::Subscription(Subscription::Anthropic, accounts)),
+                openai.map(|accounts| Source::Subscription(Subscription::OpenAI, accounts)),
+                openrouter.map(Source::OpenRouter),
+            ]
+            .into_iter()
+            .flatten(),
+        )?;
         Ok(Self {
-            codex_binary: config.codex_binary,
-            account_nicknames: config.account_nicknames,
-            label: config.label,
-            modes: MouseOrbit::new(Facet::Remaining, config.providers),
+            codex_binary,
+            label,
+            modes: MouseOrbit::new(Facet::Remaining, sources),
             stale_after,
             error_after,
             latest: None,
@@ -374,14 +518,20 @@ impl Model {
     pub fn request(&self, cadence: Duration) -> Request {
         let now = Instant::now();
         Request {
-            cooling: self
-                .polls
-                .iter()
-                .filter_map(|(provider, poll)| (poll.due(cadence) > now).then_some(*provider))
-                .collect(),
             codex_binary: self.codex_binary.clone(),
-            account_nicknames: self.account_nicknames.clone(),
-            providers: self.modes.right().clone(),
+            due: self
+                .modes
+                .right()
+                .0
+                .points()
+                .iter()
+                .filter(|source| {
+                    self.polls
+                        .get(&source.provider())
+                        .is_none_or(|poll| poll.due(cadence) <= now)
+                })
+                .cloned()
+                .collect(),
         }
     }
 
@@ -392,9 +542,9 @@ impl Model {
             .0
             .points()
             .iter()
-            .map(|provider| {
+            .map(|source| {
                 self.polls
-                    .get(&provider.provider())
+                    .get(&source.provider())
                     .map_or(Duration::ZERO, |poll| {
                         poll.due(cadence).saturating_duration_since(now)
                     })
@@ -410,17 +560,13 @@ impl Model {
                 for (provider, feed) in &sample.feeds {
                     self.polls
                         .entry(*provider)
-                        .or_insert(Poll {
-                            completed: now,
-                            failures: 0,
-                            retry: Duration::ZERO,
-                        })
+                        .or_insert_with(|| Poll::new(now))
                         .record(feed, now);
                 }
                 if let Some(previous) = self.latest.take() {
                     for (provider, feed) in previous.feeds {
                         if feed.is_ok() && !sample.feeds.get(&provider).is_some_and(Result::is_ok) {
-                            let _ = sample.feeds.insert(provider, feed);
+                            sample.feeds.insert(provider, feed);
                         }
                     }
                 }
@@ -430,14 +576,10 @@ impl Model {
             Err(error) => {
                 // A failed whole probe must not leave already-due sources spinning.
                 let now = Instant::now();
-                for provider in self.modes.right().0.points() {
+                for source in self.modes.right().0.points() {
                     self.polls
-                        .entry(provider.provider())
-                        .or_insert(Poll {
-                            completed: now,
-                            failures: 0,
-                            retry: Duration::ZERO,
-                        })
+                        .entry(source.provider())
+                        .or_insert_with(|| Poll::new(now))
                         .record(&Err(ProbeError::Transport(TransportError::Timeout)), now);
                 }
                 error_view(&self.label, error)
@@ -483,7 +625,9 @@ impl Model {
             if failed > 0 && failed == snapshot.limits.len() {
                 return Health::Error;
             }
-            if failed > 0 && matches!(health, Health::Ok) {
+            if (failed > 0 || matches!(snapshot.refresh, Refresh::Retry(_)))
+                && matches!(health, Health::Ok)
+            {
                 return Health::Degraded;
             }
         }
@@ -561,137 +705,148 @@ fn render_reset(limit: &Limit) -> Markup {
 }
 
 pub async fn probe(request: Request, io: &ProbeIo) -> Reply {
-    let codex_enabled =
-        request.providers.contains(Provider::Codex) && !request.cooling.contains(&Provider::Codex);
-    let claude_enabled = request.providers.contains(Provider::Claude)
-        && !request.cooling.contains(&Provider::Claude);
-    let openrouter_token = request
-        .providers
-        .openrouter_token_file()
-        .filter(|_| !request.cooling.contains(&Provider::OpenRouter))
-        .map(Path::to_path_buf);
-    let codex = async {
-        if codex_enabled {
-            Some((
-                Provider::Codex,
-                sever(
-                    SOURCE_TIMEOUT,
-                    read_codex_quota(&request.codex_binary, &request.account_nicknames),
-                )
-                .await,
-            ))
-        } else {
-            None
-        }
-    };
-    let claude = async {
-        if claude_enabled {
-            Some((
-                Provider::Claude,
-                sever(SOURCE_TIMEOUT, Box::pin(read_claude_quota(io))).await,
-            ))
-        } else {
-            None
-        }
-    };
-    let openrouter = async {
-        if let Some(token_file) = openrouter_token {
-            Some((
-                Provider::OpenRouter,
-                sever(SOURCE_TIMEOUT, read_openrouter_quota(&token_file, io)).await,
-            ))
-        } else {
-            None
-        }
-    };
-    let (codex, claude, openrouter) = tokio::join!(codex, claude, openrouter);
-    let mut feeds = HashMap::new();
-    for (provider, feed) in [codex, claude, openrouter].into_iter().flatten() {
+    let Request { codex_binary, due } = &request;
+    let deadline = Instant::now() + SOURCE_TIMEOUT;
+    let read = |provider: Provider| async move {
+        let source = due.iter().find(|source| source.provider() == provider)?;
+        let feed = sever(deadline, Box::pin(source.read(codex_binary, io))).await;
         if let Err(error) = &feed {
             tracing::warn!(%provider, %error, "quota source failed");
         }
-        let _ = feeds.insert(provider, feed);
-    }
-    Ok(Sample { feeds })
+        Some((provider, feed))
+    };
+    let (anthropic, openai, openrouter) = tokio::join!(
+        read(Provider::Anthropic),
+        read(Provider::OpenAI),
+        read(Provider::OpenRouter)
+    );
+    Ok(Sample {
+        feeds: [anthropic, openai, openrouter]
+            .into_iter()
+            .flatten()
+            .collect(),
+    })
 }
 
 async fn sever<T>(
-    limit: Duration,
+    deadline: Instant,
     future: impl Future<Output = Result<T, ProbeError>>,
 ) -> Result<T, ProbeError> {
-    timeout(limit, future)
+    timeout_at(deadline, future)
         .await
         .map_err(|_| ProbeError::Transport(TransportError::Timeout))?
 }
 
-async fn read_codex_quota(binary: &Path, nicknames: &HashMap<String, String>) -> Feed {
-    let mut command = Command::new(binary);
-    let _ = command
-        .arg("quota")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let output = timeout(CODEX_TIMEOUT, command.output())
-        .await
-        .map_err(|_| ProbeError::Transport(TransportError::Timeout))?
-        .map_err(|error| ProbeError::Unit(format!("cannot read Codex quotas: {error}")))?;
-    if !output.status.success() {
-        return Err(ProbeError::Unit(format!(
-            "{} quota failed: {}",
-            binary.display(),
-            output.status
-        )));
-    }
-    if output.stdout.len() > RESPONSE_LIMIT {
-        return Err(ProbeError::Unit(
-            "Codex quota response exceeds size limit".to_owned(),
-        ));
-    }
-    let envelope: CodexEnvelope = serde_json::from_slice(&output.stdout)
-        .map_err(|error| ProbeError::Unit(format!("invalid Codex quota response: {error}")))?;
-    Ok(envelope.snapshot(nicknames, Utc::now()))
-}
-
-#[derive(Debug, Deserialize)]
-struct CodexEnvelope {
-    accounts: Vec<CodexAccount>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CodexAccount {
-    id: String,
-    email: Option<String>,
-    remaining_percent: Option<f64>,
-    resets_at: Option<i64>,
-}
-
-impl CodexEnvelope {
-    fn snapshot(self, nicknames: &HashMap<String, String>, captured_at: DateTime<Utc>) -> Snapshot {
-        Snapshot {
-            captured_at,
-            limits: self
-                .accounts
-                .into_iter()
-                .map(|account| {
-                    let email = account.email.unwrap_or(account.id);
-                    let name = nicknames.get(&email).cloned().unwrap_or(email);
-                    Limit {
-                        account: Some(name),
-                        window: Some(Window::Week),
-                        remaining: account
-                            .remaining_percent
-                            .and_then(percent)
-                            .map_or(Quantity::Unavailable, Quantity::Percent),
-                        resets_at: account.resets_at,
-                    }
-                })
-                .collect(),
+async fn read_subscription(binary: &Path, subscription: Subscription, accounts: &Accounts) -> Feed {
+    let deadline = Instant::now() + CODEX_TIMEOUT;
+    let reads = match accounts {
+        Accounts::Every => collect_quota(spawn_quota(binary, subscription, None)?, deadline)
+            .await?
+            .into_iter()
+            .map(Ok)
+            .collect(),
+        Accounts::Named(selectors) => {
+            // Every child starts before the first is awaited, so all share one deadline.
+            let children = selectors
+                .iter()
+                .map(|selector| spawn_quota(binary, subscription, Some(selector.as_str())))
+                .collect::<Vec<_>>();
+            let mut reads = Vec::with_capacity(children.len());
+            for (selector, child) in selectors.iter().zip(children) {
+                reads.push(
+                    read_selector(child, deadline)
+                        .await
+                        .map_err(|error| (selector.as_str(), error)),
+                );
+            }
+            reads
         }
-    }
+    };
+    subscription.snapshot(reads, Utc::now())
 }
 
-async fn read_openrouter_quota(token_file: &Path, io: &ProbeIo) -> Feed {
+/// Starts one `codex quota` read; dropping the child kills it.
+fn spawn_quota(
+    binary: &Path,
+    subscription: Subscription,
+    selector: Option<&str>,
+) -> Result<Child, ProbeError> {
+    let mut command = Command::new(binary);
+    command.args(["quota", "--provider", subscription.provider().key()]);
+    if let Some(selector) = selector {
+        // The `=` form keeps a selector that begins with `-` a value.
+        command.arg(format!("--account={selector}"));
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| ProbeError::Unit(format!("cannot start Codex quota: {error}")))
+}
+
+async fn collect_quota(
+    mut child: Child,
+    deadline: Instant,
+) -> Result<Vec<QuotaAccount>, ProbeError> {
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(ProbeError::Unit(
+            "Codex quota pipes are unavailable".to_owned(),
+        ));
+    };
+    sever(deadline, async {
+        let (mut output, mut diagnostic) = (Vec::new(), Vec::new());
+        let mut stdout = stdout.take(RESPONSE_LIMIT as u64 + 1);
+        let mut stderr = stderr.take(DIAGNOSTIC_LIMIT);
+        tokio::try_join!(
+            stdout.read_to_end(&mut output),
+            stderr.read_to_end(&mut diagnostic)
+        )
+        .map_err(TransportError::from)?;
+        if output.len() > RESPONSE_LIMIT {
+            return Err(ProbeError::Unit(
+                "Codex quota response exceeds size limit".to_owned(),
+            ));
+        }
+        let status = child.wait().await.map_err(TransportError::from)?;
+        if !status.success() {
+            let diagnostic = String::from_utf8_lossy(&diagnostic);
+            let reason = diagnostic
+                .lines()
+                .map(str::trim)
+                .rfind(|line| !line.is_empty())
+                .unwrap_or("no diagnostic");
+            return Err(ProbeError::Unit(format!(
+                "Codex quota failed ({status}): {reason}"
+            )));
+        }
+        serde_json::from_slice::<QuotaEnvelope>(&output)
+            .map(|envelope| envelope.accounts)
+            .map_err(|error| {
+                ProbeError::Unit(format!("invalid subscription quota response: {error}"))
+            })
+    })
+    .await
+}
+
+/// The one account Codex resolves a selector to.
+async fn read_selector(
+    child: Result<Child, ProbeError>,
+    deadline: Instant,
+) -> Result<QuotaAccount, ProbeError> {
+    let [account] = <[QuotaAccount; 1]>::try_from(collect_quota(child?, deadline).await?).map_err(
+        |accounts| {
+            ProbeError::Unit(format!(
+                "Codex quota resolved one selector to {} accounts",
+                accounts.len()
+            ))
+        },
+    )?;
+    Ok(account)
+}
+
+async fn read_openrouter(token_file: &Path, io: &ProbeIo) -> Feed {
     let raw = io.read(token_file).await?;
     if raw.len() > TOKEN_LIMIT {
         return Err(ProbeError::Unit(format!(
@@ -737,6 +892,7 @@ impl OpenRouterEnvelope {
         }
         Ok(Snapshot {
             captured_at,
+            refresh: Refresh::Cadence,
             limits: vec![Limit {
                 account: None,
                 window: None,
@@ -750,108 +906,49 @@ impl OpenRouterEnvelope {
     }
 }
 
-// Read Claude-owned credentials afresh; never race its rotating refresh token.
-async fn read_claude_quota(io: &ProbeIo) -> Feed {
-    let root = nonempty_env_path("CLAUDE_CONFIG_DIR")
-        .or_else(|| nonempty_env_path("HOME").map(|home| home.join(".claude")))
-        .ok_or_else(|| {
-            ProbeError::Unit("Claude credentials directory is unavailable".to_owned())
-        })?;
-    let raw = io.read(root.join(".credentials.json")).await?;
-    if raw.len() > TOKEN_LIMIT {
-        return Err(ProbeError::Unit(
-            "Claude credentials exceed size limit".to_owned(),
-        ));
-    }
-    let credentials: ClaudeCredentials = serde_json::from_slice(&raw).map_err(|_| {
-        ProbeError::Unit("invalid Claude credentials; log in with Claude Code".to_owned())
-    })?;
-    let oauth = credentials.claude_ai_oauth;
-    if oauth.access_token.trim().is_empty() || oauth.expires_at <= Utc::now().timestamp_millis() {
-        return Err(ProbeError::Unit(
-            "Claude credentials expired or empty; renew through Claude Code".to_owned(),
-        ));
-    }
-    let url =
-        Url::parse(CLAUDE_USAGE_ENDPOINT).map_err(|error| ProbeError::Unit(error.to_string()))?;
-    let body = io
-        .get_bearer_headers(
-            url,
-            &oauth.access_token,
-            [("anthropic-beta", "oauth-2025-04-20")],
-        )
-        .await?;
-    let usage: ClaudeUsage = serde_json::from_slice(&body)
-        .map_err(|_| ProbeError::Unit("invalid Claude usage response".to_owned()))?;
-    usage.snapshot(Utc::now())
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClaudeCredentials {
-    claude_ai_oauth: ClaudeOauth,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClaudeOauth {
-    access_token: String,
-    expires_at: i64,
+#[derive(Debug, Deserialize)]
+struct QuotaEnvelope {
+    accounts: Vec<QuotaAccount>,
 }
 
 #[derive(Debug, Deserialize)]
-struct ClaudeUsage {
-    five_hour: Option<ClaudeWindow>,
-    seven_day: Option<ClaudeWindow>,
+#[serde(rename_all = "camelCase")]
+struct QuotaAccount {
+    id: String,
+    email: Option<String>,
+    nickname: Option<String>,
+    five_hour: Option<QuotaWindow>,
+    seven_day: Option<QuotaWindow>,
+    captured_at: Option<i64>,
+    retry_after_sec: u64,
+    error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-struct ClaudeWindow {
-    utilization: f64,
-    resets_at: Option<DateTime<Utc>>,
+#[serde(rename_all = "camelCase")]
+struct QuotaWindow {
+    remaining_percent: f64,
+    resets_at: Option<i64>,
 }
 
-impl ClaudeUsage {
-    fn snapshot(self, captured_at: DateTime<Utc>) -> Feed {
-        let limits = [
-            (Window::FiveHours, self.five_hour),
-            (Window::Week, self.seven_day),
-        ]
-        .into_iter()
-        .map(|(window, usage)| {
-            // An absent window is unknown, never an invented 100% remaining.
-            let remaining = usage
-                .as_ref()
-                .and_then(|limit| percent(limit.utilization))
-                .map_or(Quantity::Unavailable, |used| Quantity::Percent(100 - used));
-            Limit {
-                account: None,
-                window: Some(window),
-                remaining,
-                resets_at: usage
-                    .and_then(|limit| limit.resets_at)
-                    .map(|at| at.timestamp()),
-            }
-        })
-        .collect::<Vec<_>>();
-        if limits
-            .iter()
-            .all(|limit| matches!(limit.remaining, Quantity::Unavailable))
-        {
-            return Err(ProbeError::Unit(
-                "Claude usage response contains no limits".to_owned(),
-            ));
+/// A listed account: Codex's row, or the selector Codex could not read.
+type Read<'a> = Result<QuotaAccount, (&'a str, ProbeError)>;
+
+impl QuotaAccount {
+    /// Codex's name for the account.
+    fn label(&self) -> &str {
+        self.nickname
+            .as_deref()
+            .or(self.email.as_deref())
+            .unwrap_or(&self.id)
+    }
+
+    const fn window(&self, window: Window) -> Option<&QuotaWindow> {
+        match window {
+            Window::FiveHours => self.five_hour.as_ref(),
+            Window::Week => self.seven_day.as_ref(),
         }
-        Ok(Snapshot {
-            captured_at,
-            limits,
-        })
     }
-}
-
-fn nonempty_env_path(name: &str) -> Option<PathBuf> {
-    let value = std::env::var_os(name)?;
-    (!value.is_empty()).then(|| PathBuf::from(value))
 }
 
 fn percent(value: f64) -> Option<u8> {
@@ -862,14 +959,14 @@ fn percent(value: f64) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, future, path::PathBuf, time::Duration};
+    use std::{collections::HashMap, future, time::Duration};
 
     use chrono::Utc;
+    use tokio::time::Instant;
 
-    use super::ClaudeUsage;
     use super::{
-        CodexEnvelope, Config, Facet, Limit, Model, OpenRouterEnvelope, Provider, ProviderConfig,
-        Providers, Quantity, Snapshot, Window, sever,
+        Config, Facet, Limit, Model, OpenRouterEnvelope, Poll, Provider, Quantity, QuotaEnvelope,
+        Read, Refresh, Sample, Snapshot, Subscription, Window, sever,
     };
     use crate::{
         core::{Button, Health},
@@ -877,20 +974,23 @@ mod tests {
         units::{ProbeError, Reaction},
     };
 
+    const EVERY_PROVIDER: &str = r#"
+        stale_after_sec = 60
+        error_after_sec = 120
+        anthropic = {}
+        openai = {}
+        openrouter = { token_file = "/run/secrets/openrouter" }
+    "#;
+
+    fn model(config: &str) -> anyhow::Result<Model> {
+        Model::new(toml::from_str(config)?).map_err(anyhow::Error::msg)
+    }
+
     #[test]
     fn provider_retries_back_off_independently_and_recover() {
-        use std::time::Instant;
         let now = Instant::now();
-        let mut failed = super::Poll {
-            completed: now,
-            failures: 0,
-            retry: Duration::ZERO,
-        };
-        let healthy = super::Poll {
-            completed: now,
-            failures: 0,
-            retry: Duration::ZERO,
-        };
+        let mut failed = Poll::new(now);
+        let healthy = Poll::new(now);
         let cadence = Duration::from_secs(60);
         for seconds in [10, 20, 40, 80, 160, 320, 600, 600] {
             failed.record(&Err(ProbeError::Transport(TransportError::Timeout)), now);
@@ -908,6 +1008,7 @@ mod tests {
             &Ok(Snapshot {
                 captured_at: Utc::now(),
                 limits: Vec::new(),
+                refresh: Refresh::Cadence,
             }),
             now,
         );
@@ -916,6 +1017,7 @@ mod tests {
         failed.record(
             &Ok(Snapshot {
                 captured_at: Utc::now(),
+                refresh: Refresh::Cadence,
                 limits: vec![Limit {
                     account: None,
                     window: Some(Window::Week),
@@ -929,52 +1031,8 @@ mod tests {
     }
 
     #[test]
-    fn provider_set_rejects_duplicates_and_relative_secrets() {
-        assert!(Providers::new(vec![ProviderConfig::Codex, ProviderConfig::Codex]).is_err());
-        assert!(
-            Providers::new(vec![ProviderConfig::OpenRouter {
-                token_file: PathBuf::from("token"),
-            }])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn codex_accounts_keep_separate_labels_and_failures() {
-        let raw = r#"{"accounts":[
-            {"id":"a","email":"a@example.com","remainingPercent":73,"resetsAt":1776967090},
-            {"id":"b","email":"b@example.com","remainingPercent":null,"resetsAt":null}
-        ]}"#;
-        let envelope = serde_json::from_str::<CodexEnvelope>(raw);
-        assert!(envelope.is_ok());
-        let Ok(envelope) = envelope else { return };
-        let names = HashMap::from([
-            ("a@example.com".into(), "main".into()),
-            ("b@example.com".into(), "alt".into()),
-        ]);
-        let snapshot = envelope.snapshot(&names, Utc::now());
-        assert_eq!(
-            snapshot
-                .limits
-                .iter()
-                .map(|limit| limit.account.as_deref())
-                .collect::<Vec<_>>(),
-            vec![Some("main"), Some("alt")]
-        );
-        assert!(matches!(
-            snapshot.limits[0].remaining,
-            Quantity::Percent(73)
-        ));
-        assert!(matches!(
-            snapshot.limits[1].remaining,
-            Quantity::Unavailable
-        ));
-        let rendered = super::render_snapshot(&snapshot, Facet::Remaining).to_string();
-        assert!(
-            rendered.contains("main ")
-                && rendered.contains("alt ")
-                && rendered.contains("unavailable")
-        );
+    fn openrouter_secrets_must_be_absolute() {
+        assert!(toml::from_str::<Config>(r#"openrouter = { token_file = "token" }"#).is_err());
     }
 
     #[test]
@@ -998,62 +1056,111 @@ mod tests {
     }
 
     #[test]
-    fn claude_usage_keeps_exhausted_and_unknown_windows_distinct() {
-        // Session telemetry omitted exhausted windows; account usage must not hide them.
-        let usage = serde_json::from_str::<ClaudeUsage>(
-            r#"{
-            "five_hour":{"utilization":100,"resets_at":"2026-09-10T18:49:59.997744+00:00"},
-            "seven_day":{"utilization":38,"resets_at":null}
-        }"#,
+    fn subscription_accounts_preserve_cached_age_and_independent_retries() -> anyhow::Result<()> {
+        let now = Utc::now();
+        let cached_at = now.timestamp() - 90;
+        let rows = || -> anyhow::Result<Vec<Read<'static>>> {
+            let envelope: QuotaEnvelope = serde_json::from_value(serde_json::json!({"accounts": [
+                {
+                    "id": "a", "email": "a@example.com", "nickname": "main",
+                    "fiveHour": {"remainingPercent": 0, "resetsAt": now.timestamp() + 60},
+                    "sevenDay": {"remainingPercent": 62, "resetsAt": null},
+                    "capturedAt": cached_at, "retryAfterSec": 900, "error": "HTTP 429"
+                },
+                {
+                    "id": "b", "email": "b@example.com", "nickname": null,
+                    "fiveHour": null,
+                    "sevenDay": {"remainingPercent": 73, "resetsAt": null},
+                    "capturedAt": now.timestamp(), "retryAfterSec": 20, "error": null
+                }
+            ]}))?;
+            Ok(envelope.accounts.into_iter().map(Ok).collect())
+        };
+        let weekly = Subscription::OpenAI
+            .snapshot(rows()?, now)
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(weekly.limits.len(), 2);
+        assert!(
+            weekly
+                .limits
+                .iter()
+                .all(|limit| matches!(limit.window, Some(Window::Week)))
         );
-        assert!(usage.is_ok());
-        let Ok(usage) = usage else { return };
-        let snapshot = usage.snapshot(Utc::now());
-        assert!(snapshot.is_ok());
-        let Ok(snapshot) = snapshot else { return };
+        assert!(matches!(weekly.limits[0].remaining, Quantity::Percent(62)));
+        assert!(matches!(weekly.limits[1].remaining, Quantity::Percent(73)));
+        let mut reads = rows()?;
+        reads.push(Err((
+            "gone",
+            ProbeError::Unit("no such account".to_owned()),
+        )));
+        let snapshot = Subscription::Anthropic
+            .snapshot(reads, now)
+            .map_err(anyhow::Error::msg)?;
+        // A hot cache read must neither re-age failed data nor inherit its longest cooldown.
+        assert_eq!(snapshot.captured_at.timestamp(), cached_at);
         assert!(matches!(snapshot.limits[0].remaining, Quantity::Percent(0)));
         assert!(matches!(
             snapshot.limits[1].remaining,
             Quantity::Percent(62)
         ));
         assert!(snapshot.limits[0].resets_at.is_some());
-        let partial = ClaudeUsage {
-            five_hour: None,
-            seven_day: Some(super::ClaudeWindow {
-                utilization: 38.0,
-                resets_at: None,
-            }),
-        };
-        let snapshot = partial.snapshot(Utc::now());
-        assert!(snapshot.is_ok());
-        let Ok(snapshot) = snapshot else { return };
         assert!(matches!(
-            snapshot.limits[0].remaining,
+            snapshot.limits[2].remaining,
             Quantity::Unavailable
         ));
+        assert!(matches!(
+            snapshot.limits[3].remaining,
+            Quantity::Percent(73)
+        ));
+        // Codex names each account; a selector it cannot resolve names itself.
+        assert_eq!(
+            snapshot
+                .limits
+                .iter()
+                .map(|limit| limit.account.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                Some("main"),
+                Some("main"),
+                Some("b@example.com"),
+                Some("b@example.com"),
+                Some("gone"),
+                Some("gone"),
+            ]
+        );
+        // Every read failing means the shared server is out; the last snapshot must survive.
+        assert!(
+            Subscription::OpenAI
+                .snapshot(vec![Err(("gone", ProbeError::Unit(String::new())))], now)
+                .is_err()
+        );
+        let feed = Ok(snapshot);
+        let completed = Instant::now();
+        let mut poll = Poll::new(completed);
+        for _ in 0..8 {
+            poll.record(&feed, completed);
+            assert_eq!(
+                poll.due(Duration::from_secs(60)) - completed,
+                Duration::from_secs(20)
+            );
+        }
+        let mut model = model("anthropic = {}")?;
+        let view = model.apply(Ok(Sample {
+            feeds: HashMap::from([(Provider::Anthropic, feed)]),
+        }));
+        assert_eq!(view.health, Health::Degraded);
+        let rendered = view.body.to_string();
+        assert!(
+            rendered.contains("main ")
+                && rendered.contains("gone ")
+                && rendered.contains("unavailable")
+        );
+        Ok(())
     }
 
     #[test]
-    fn provider_and_facet_generators_traverse_the_product() {
-        let providers = Providers::new(vec![
-            ProviderConfig::Claude,
-            ProviderConfig::Codex,
-            ProviderConfig::OpenRouter {
-                token_file: PathBuf::from("/run/secrets/openrouter"),
-            },
-        ]);
-        assert!(providers.is_ok());
-        let Ok(providers) = providers else { return };
-        let model = Model::new(Config {
-            codex_binary: PathBuf::from("codex"),
-            account_nicknames: HashMap::new(),
-            label: "quota".to_owned(),
-            providers,
-            stale_after_sec: 60.0,
-            error_after_sec: 120.0,
-        });
-        assert!(model.is_ok());
-        let Ok(mut model) = model else { return };
+    fn provider_and_facet_generators_traverse_the_product() -> anyhow::Result<()> {
+        let mut model = model(EVERY_PROVIDER)?;
         let now = Utc::now();
         let percent_limit = |window| Limit {
             account: None,
@@ -1061,12 +1168,13 @@ mod tests {
             remaining: Quantity::Percent(50),
             resets_at: Some(now.timestamp() + 60),
         };
-        model.latest = Some(super::Sample {
+        model.latest = Some(Sample {
             feeds: HashMap::from([
                 (
-                    Provider::Claude,
+                    Provider::Anthropic,
                     Ok(Snapshot {
                         captured_at: now,
+                        refresh: Refresh::Cadence,
                         limits: vec![
                             percent_limit(Window::FiveHours),
                             percent_limit(Window::Week),
@@ -1074,9 +1182,10 @@ mod tests {
                     }),
                 ),
                 (
-                    Provider::Codex,
+                    Provider::OpenAI,
                     Ok(Snapshot {
                         captured_at: now,
+                        refresh: Refresh::Cadence,
                         limits: vec![percent_limit(Window::Week)],
                     }),
                 ),
@@ -1084,6 +1193,7 @@ mod tests {
                     Provider::OpenRouter,
                     Ok(Snapshot {
                         captured_at: now,
+                        refresh: Refresh::Cadence,
                         limits: vec![Limit {
                             account: None,
                             window: None,
@@ -1112,15 +1222,18 @@ mod tests {
         assert!(model.render().body.to_string().contains("$4.25"));
         assert!(matches!(model.click(Button::Right), Reaction::Publish(_)));
         assert!(model.render().body.to_string().contains("cc"));
-        let _ = model.apply(Ok(super::Sample {
+        model.apply(Ok(Sample {
             feeds: HashMap::from([
                 (
-                    Provider::Claude,
+                    Provider::Anthropic,
                     Err(ProbeError::Transport(TransportError::RateLimited(
                         Duration::from_secs(300),
                     ))),
                 ),
-                (Provider::Codex, Err(ProbeError::Unit("severed".to_owned()))),
+                (
+                    Provider::OpenAI,
+                    Err(ProbeError::Unit("severed".to_owned())),
+                ),
                 (
                     Provider::OpenRouter,
                     Err(ProbeError::Unit("severed".to_owned())),
@@ -1130,73 +1243,50 @@ mod tests {
         assert!(model.render().body.to_string().contains("5h"));
         assert!(matches!(model.click(Button::Middle), Reaction::Poll));
         // A repaint or explicit refresh must neither re-age old data nor evade a 429.
+        assert_eq!(model.request(Duration::from_secs(60)).due, []);
         assert!(
-            model
-                .request(Duration::from_secs(60))
-                .cooling
-                .contains(&Provider::Claude)
-        );
-        assert!(
-            model.polls[&Provider::Claude]
+            model.polls[&Provider::Anthropic]
                 .due(Duration::from_secs(60))
-                .duration_since(std::time::Instant::now())
+                .duration_since(Instant::now())
                 > Duration::from_secs(299)
         );
-        assert!(
-            model
-                .request(Duration::from_secs(60))
-                .cooling
-                .contains(&Provider::Codex)
-        );
-        let _ = model.apply(Ok(super::Sample {
+        model.apply(Ok(Sample {
             feeds: HashMap::new(),
         }));
         let Some(Ok(snapshot)) = model
             .latest
             .as_ref()
-            .and_then(|sample| sample.feeds.get(&Provider::Claude))
+            .and_then(|sample| sample.feeds.get(&Provider::Anthropic))
         else {
-            unreachable!("last successful sample must survive suppression")
+            anyhow::bail!("last successful sample must survive suppression")
         };
         assert_eq!(snapshot.captured_at, now);
+        Ok(())
     }
 
     #[test]
-    fn border_health_belongs_only_to_the_selected_provider() {
-        let providers = Providers::new(vec![
-            ProviderConfig::Claude,
-            ProviderConfig::Codex,
-            ProviderConfig::OpenRouter {
-                token_file: PathBuf::from("/run/secrets/openrouter"),
-            },
-        ]);
-        assert!(providers.is_ok());
-        let Ok(providers) = providers else { return };
-        let model = Model::new(Config {
-            codex_binary: PathBuf::from("codex"),
-            account_nicknames: HashMap::new(),
-            label: "quota".to_owned(),
-            providers,
-            stale_after_sec: 60.0,
-            error_after_sec: 120.0,
-        });
-        assert!(model.is_ok());
-        let Ok(mut model) = model else { return };
+    fn border_health_belongs_only_to_the_selected_provider() -> anyhow::Result<()> {
+        let mut model = model(EVERY_PROVIDER)?;
         let now = Utc::now();
-        model.latest = Some(super::Sample {
+        model.latest = Some(Sample {
             feeds: HashMap::from([
                 (
-                    Provider::Claude,
+                    Provider::Anthropic,
                     Ok(Snapshot {
                         captured_at: now - chrono::Duration::seconds(90),
+                        refresh: Refresh::Cadence,
                         limits: Vec::new(),
                     }),
                 ),
-                (Provider::Codex, Err(ProbeError::Unit("severed".to_owned()))),
+                (
+                    Provider::OpenAI,
+                    Err(ProbeError::Unit("severed".to_owned())),
+                ),
                 (
                     Provider::OpenRouter,
                     Ok(Snapshot {
                         captured_at: now,
+                        refresh: Refresh::Cadence,
                         limits: Vec::new(),
                     }),
                 ),
@@ -1209,27 +1299,25 @@ mod tests {
         assert!(matches!(model.click(Button::Right), Reaction::Publish(_)));
         assert_eq!(model.render().health, Health::Ok);
 
-        let Some(sample) = model.latest.as_mut() else {
-            return;
+        let Some(Ok(anthropic)) = model
+            .latest
+            .as_mut()
+            .and_then(|sample| sample.feeds.get_mut(&Provider::Anthropic))
+        else {
+            anyhow::bail!("the seeded sample must remain")
         };
-        let Some(Ok(claude)) = sample.feeds.get_mut(&Provider::Claude) else {
-            return;
-        };
-        claude.captured_at = now - chrono::Duration::seconds(180);
+        anthropic.captured_at = now - chrono::Duration::seconds(180);
         assert_eq!(model.render().health, Health::Ok);
         assert!(matches!(model.click(Button::Right), Reaction::Publish(_)));
         assert_eq!(model.render().health, Health::Error);
+        Ok(())
     }
 
     #[tokio::test]
     async fn one_stalled_source_cannot_suppress_its_peers() {
-        let fast = sever(Duration::from_millis(5), async {
-            Ok::<_, ProbeError>("alive")
-        });
-        let stalled = sever(
-            Duration::from_millis(5),
-            future::pending::<Result<&str, ProbeError>>(),
-        );
+        let deadline = Instant::now() + Duration::from_millis(5);
+        let fast = sever(deadline, async { Ok::<_, ProbeError>("alive") });
+        let stalled = sever(deadline, future::pending::<Result<&str, ProbeError>>());
         let (fast, stalled) = tokio::join!(fast, stalled);
         assert_eq!(fast.ok(), Some("alive"));
         assert!(matches!(

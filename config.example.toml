@@ -60,24 +60,32 @@ ping_window = 25
 [[units]]
 type = "Quota"
 # Quota probes are clamped to a 10-second minimum.
-# Healthy sources poll every minute by default. Failed sources retry after
-# 10, 20, 40, 80, 160, 320, then 600 seconds; success resets the backoff.
-# HTTP Retry-After can require a longer wait. Sources retry independently.
-# Claude reads $CLAUDE_CONFIG_DIR/.credentials.json (default ~/.claude).
-# Sign in/renew credentials with Claude Code; no status-line helper is needed.
-# Left toggles remaining/reset data; right cycles sources; middle refreshes.
+# Healthy providers poll every minute by default. CLI/OpenRouter failures retry
+# after 10, 20, 40, 80, 160, 320, then 600 seconds; success resets the backoff.
+# HTTP Retry-After can require a longer wait. Providers retry independently.
+# Subscription account failures use the shared cache's earliest account deadline.
+# Left toggles remaining/reset data; right cycles providers; middle refreshes.
 poll_interval = 60.0
 label = "quota"
-providers = [
-  { source = "claude" },
-  { source = "codex" },
-  # OpenRouter's credits endpoint requires a management key.
-  { source = "openrouter", token_file = "/run/secrets/openrouter-management-key" },
-]
 stale_after_sec = 1800.0
 error_after_sec = 86400.0
-# Codex 1337 `codex quota` enumerates saved accounts without switching them.
-# Each account gets a weekly [nickname 1w remaining%] box; unmatched emails label themselves.
-account_nicknames = { "primary@example.com" = "main", "secondary@example.com" = "alt" }
 # Set an absolute path when the desktop PATH selects a different Codex build.
 codex_binary = "codex"
+
+# Each provider table joins the right-click cycle, which runs anthropic, openai,
+# openrouter; undeclared providers are never read.
+# Codex 1337 owns subscription accounts: sign-in, renewal, quota caching,
+# cooldowns, and nicknames. Boxes carry Codex's nickname, email, or account ID.
+# `accounts` lists Codex selectors (nickname, email, or account ID) in display
+# order, and unlisted accounts are never read; omit it to show every saved
+# account. A selector Codex cannot resolve shows `unavailable`.
+[units.anthropic]
+# 5-hour and weekly boxes per account.
+accounts = ["main", "alt"]
+
+[units.openai]
+# Weekly boxes for every saved account.
+
+[units.openrouter]
+# The credits endpoint requires a management key.
+token_file = "/run/secrets/openrouter-management-key"

@@ -220,7 +220,8 @@ mod tests {
         );
         let quota = toml::from_str::<toml::Value>(
             r#"type = "Quota"
-               poll_interval = 1"#,
+               poll_interval = 1
+               anthropic = {}"#,
         );
         assert!(weather.is_ok());
         assert!(quota.is_ok());
