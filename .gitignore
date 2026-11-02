@@ -4,3 +4,4 @@ flamegraph.svg
 .cargo_home
 .claude/
 .codex
+.worktrees/
