@@ -20,7 +20,7 @@ keywords = ["i3", "i3bar", "status-bar", "linux"]
 license = "MIT"
 publish = ["crates-io"]
 readme = "README.md"
-repository = "https://github.com/aoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoa/empty-status"
+repository = "https://github.com/forever-and-ever/empty-status"
 rust-version = "1.98.0"
 version = "6.0.0"
 
