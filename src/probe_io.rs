@@ -103,13 +103,8 @@ impl ProbeIo {
                         .ok()
                         .map(Duration::from_secs)
                         .or_else(|| {
-                            chrono::DateTime::parse_from_rfc2822(value)
-                                .ok()
-                                .and_then(|at| {
-                                    (at.with_timezone(&chrono::Utc) - chrono::Utc::now())
-                                        .to_std()
-                                        .ok()
-                                })
+                            let at = jiff::fmt::rfc2822::parse(value).ok()?.timestamp();
+                            Duration::try_from(jiff::Timestamp::now().duration_until(at)).ok()
                         })
                 })
                 .unwrap_or(Duration::ZERO);

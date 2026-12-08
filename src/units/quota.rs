@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, Local, TimeZone, Utc};
+use jiff::{Timestamp, tz::TimeZone};
 use reqwest::Url;
 use serde::Deserialize;
 use serde_inline_default::serde_inline_default;
@@ -123,7 +123,7 @@ type Feed = Result<Snapshot, ProbeError>;
 
 #[derive(Debug)]
 struct Snapshot {
-    captured_at: DateTime<Utc>,
+    captured_at: Timestamp,
     limits: Vec<Limit>,
     refresh: Refresh,
 }
@@ -364,7 +364,7 @@ impl Subscription {
         }
     }
 
-    fn snapshot(self, reads: Vec<Read<'_>>, now: DateTime<Utc>) -> Feed {
+    fn snapshot(self, reads: Vec<Read<'_>>, now: Timestamp) -> Feed {
         let windows = self.windows();
         let mut limits = Vec::with_capacity(reads.len() * windows.len());
         let (mut captured_at, mut refresh_after, mut outage) = (None, None, None);
@@ -388,7 +388,7 @@ impl Subscription {
             let captured = account
                 .captured_at
                 .map(|epoch| {
-                    Utc.timestamp_opt(epoch, 0).single().ok_or_else(|| {
+                    Timestamp::from_second(epoch).map_err(|_| {
                         ProbeError::Unit("invalid subscription quota capture timestamp".to_owned())
                     })
                 })
@@ -677,9 +677,7 @@ impl Model {
         let Some(Ok(snapshot)) = sample.feeds.get(&provider) else {
             return SourceState::Missing;
         };
-        let age = Utc::now()
-            .signed_duration_since(snapshot.captured_at)
-            .to_std()
+        let age = Duration::try_from(Timestamp::now().duration_since(snapshot.captured_at))
             .unwrap_or(Duration::ZERO);
         if age > self.error_after {
             SourceState::Expired
@@ -735,10 +733,16 @@ fn render_reset(limit: &Limit) -> Markup {
     let window = limit.window.map_or("", Window::label);
     let reset = limit
         .resets_at
-        .and_then(|timestamp| Local.timestamp_opt(timestamp, 0).single())
+        .and_then(|timestamp| Timestamp::from_second(timestamp).ok())
         .map_or_else(
             || Markup::text("--").fg(VIOLET),
-            |at| Markup::text(at.format("%a %m-%d %H:%M").to_string()),
+            |at| {
+                Markup::text(
+                    at.to_zoned_datetime(TimeZone::system())
+                        .strftime("%a %m-%d %H:%M")
+                        .to_string(),
+                )
+            },
         );
     Markup::bracketed(account + Markup::text(format!("{window}@")).fg(GREY) + reset)
 }
@@ -768,7 +772,7 @@ async fn read_subscription(binary: &Path, subscription: Subscription, accounts: 
             reads
         }
     };
-    subscription.snapshot(reads, Utc::now())
+    subscription.snapshot(reads, Timestamp::now())
 }
 
 /// Starts one `codex quota` read; dropping the child kills it.
@@ -870,7 +874,7 @@ async fn read_openrouter(token_file: &Path, io: &ProbeIo) -> Feed {
     let body = io.get_bearer(url, token).await?;
     let envelope = serde_json::from_slice::<OpenRouterEnvelope>(&body)
         .map_err(|error| ProbeError::Unit(format!("invalid OpenRouter response: {error}")))?;
-    envelope.snapshot(Utc::now())
+    envelope.snapshot(Timestamp::now())
 }
 
 #[derive(Debug, Deserialize)]
@@ -885,7 +889,7 @@ struct OpenRouterCredits {
 }
 
 impl OpenRouterEnvelope {
-    fn snapshot(self, captured_at: DateTime<Utc>) -> Feed {
+    fn snapshot(self, captured_at: Timestamp) -> Feed {
         let credits = self.data;
         if !credits.total_credits.is_finite()
             || !credits.total_usage.is_finite()
@@ -967,7 +971,7 @@ fn percent(value: f64) -> Option<u8> {
 mod tests {
     use std::{collections::HashMap, future, time::Duration};
 
-    use chrono::Utc;
+    use jiff::{SignedDuration, Timestamp};
     use tokio::time::Instant;
 
     use super::{
@@ -1012,7 +1016,7 @@ mod tests {
         assert_eq!(failed.due(cadence) - now, Duration::from_mins(15));
         failed.record(
             &Ok(Snapshot {
-                captured_at: Utc::now(),
+                captured_at: Timestamp::now(),
                 limits: Vec::new(),
                 refresh: Refresh::Cadence,
             }),
@@ -1022,7 +1026,7 @@ mod tests {
         // A CLI may exit zero yet return unavailable accounts: this is still failure.
         failed.record(
             &Ok(Snapshot {
-                captured_at: Utc::now(),
+                captured_at: Timestamp::now(),
                 refresh: Refresh::Cadence,
                 limits: vec![Limit {
                     account: None,
@@ -1046,7 +1050,7 @@ mod tests {
         let snapshot = serde_json::from_str::<OpenRouterEnvelope>(
             r#"{"data":{"total_credits":100.5,"total_usage":25.75}}"#,
         )?
-        .snapshot(Utc::now())?;
+        .snapshot(Timestamp::now())?;
         assert!(snapshot.limits[0].window.is_none());
         assert!(matches!(
             snapshot.limits[0].remaining,
@@ -1060,13 +1064,13 @@ mod tests {
 
     #[test]
     fn subscription_accounts_preserve_cached_age_and_independent_retries() -> anyhow::Result<()> {
-        let now = Utc::now();
-        let cached_at = now.timestamp() - 90;
+        let now = Timestamp::now();
+        let cached_at = now.as_second() - 90;
         let rows = || -> anyhow::Result<Vec<Read<'static>>> {
             let envelope: QuotaEnvelope = serde_json::from_value(serde_json::json!({"accounts": [
                 {
                     "id": "a", "email": "a@example.com", "nickname": "main",
-                    "fiveHour": {"remainingPercent": 0, "resetsAt": now.timestamp() + 60},
+                    "fiveHour": {"remainingPercent": 0, "resetsAt": now.as_second() + 60},
                     "sevenDay": {"remainingPercent": 62, "resetsAt": null},
                     "capturedAt": cached_at, "retryAfterSec": 900, "error": "HTTP 429"
                 },
@@ -1074,7 +1078,7 @@ mod tests {
                     "id": "b", "email": "b@example.com", "nickname": null,
                     "fiveHour": null,
                     "sevenDay": {"remainingPercent": 73, "resetsAt": null},
-                    "capturedAt": now.timestamp(), "retryAfterSec": 20, "error": null
+                    "capturedAt": now.as_second(), "retryAfterSec": 20, "error": null
                 }
             ]}))?;
             Ok(envelope.accounts.into_iter().map(Ok).collect())
@@ -1100,7 +1104,7 @@ mod tests {
             .snapshot(reads, now)
             .map_err(anyhow::Error::msg)?;
         // A hot cache read must neither re-age failed data nor inherit its longest cooldown.
-        assert_eq!(snapshot.captured_at.timestamp(), cached_at);
+        assert_eq!(snapshot.captured_at.as_second(), cached_at);
         assert!(matches!(snapshot.limits[0].remaining, Quantity::Percent(0)));
         assert!(matches!(
             snapshot.limits[1].remaining,
@@ -1164,12 +1168,12 @@ mod tests {
     #[test]
     fn provider_and_facet_generators_traverse_the_product() -> anyhow::Result<()> {
         let mut model = model(EVERY_PROVIDER)?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let percent_limit = |window| Limit {
             account: None,
             window: Some(window),
             remaining: Quantity::Percent(50),
-            resets_at: Some(now.timestamp() + 60),
+            resets_at: Some(now.as_second() + 60),
         };
         model.latest = Some(Sample {
             feeds: HashMap::from([
@@ -1270,13 +1274,13 @@ mod tests {
     #[test]
     fn border_health_belongs_only_to_the_selected_provider() -> anyhow::Result<()> {
         let mut model = model(EVERY_PROVIDER)?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         model.latest = Some(Sample {
             feeds: HashMap::from([
                 (
                     Provider::Anthropic,
                     Ok(Snapshot {
-                        captured_at: now - chrono::Duration::seconds(90),
+                        captured_at: now - SignedDuration::from_secs(90),
                         refresh: Refresh::Cadence,
                         limits: Vec::new(),
                     }),
@@ -1309,7 +1313,7 @@ mod tests {
         else {
             anyhow::bail!("the seeded sample must remain")
         };
-        anthropic.captured_at = now - chrono::Duration::seconds(180);
+        anthropic.captured_at = now - SignedDuration::from_secs(180);
         assert_eq!(model.render().health, Health::Ok);
         assert!(matches!(model.click(Button::Right), Reaction::Publish(_)));
         assert_eq!(model.render().health, Health::Error);

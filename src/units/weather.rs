@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use chrono::{DateTime, Local, TimeZone, Timelike, Utc};
+use jiff::{SignedDuration, Timestamp, ToSpan, ZonedDateTime, tz::TimeZone};
 use reqwest::Url;
 use serde::Deserialize;
 use serde_inline_default::serde_inline_default;
@@ -125,7 +125,7 @@ struct Series<P> {
 
 #[derive(Debug, Clone, Copy)]
 struct WeatherPoint {
-    at: DateTime<Utc>,
+    at: Timestamp,
     temperature_c: f64,
     relative_humidity: Option<RelativeHumidity>,
     condition: Wmo,
@@ -134,7 +134,7 @@ struct WeatherPoint {
 
 #[derive(Debug, Clone, Copy)]
 struct AirPoint {
-    at: DateTime<Utc>,
+    at: Timestamp,
     aqi: Aqi,
 }
 
@@ -155,7 +155,7 @@ enum AqiBand {
 }
 
 trait Timed: Copy {
-    fn at(self) -> DateTime<Utc>;
+    fn at(self) -> Timestamp;
 }
 
 #[derive(Debug, Clone, Copy, Deserialize_repr)]
@@ -426,7 +426,7 @@ impl Model {
 impl<P: Timed> Series<P> {
     fn immediate(&self) -> Option<P> {
         self.current.or_else(|| {
-            let now = Utc::now();
+            let now = Timestamp::now();
             self.hourly
                 .iter()
                 .rev()
@@ -436,23 +436,23 @@ impl<P: Timed> Series<P> {
         })
     }
 
-    fn nearest(&self, target: DateTime<Utc>) -> Option<P> {
+    fn nearest(&self, target: Timestamp) -> Option<P> {
         self.hourly
             .iter()
-            .min_by_key(|point| (point.at() - target).num_seconds().unsigned_abs())
-            .filter(|point| (point.at() - target).num_minutes().abs() <= 30)
+            .min_by_key(|point| point.at().duration_since(target).abs())
+            .filter(|point| point.at().duration_since(target).abs() <= SignedDuration::from_mins(30))
             .copied()
     }
 }
 
 impl Timed for WeatherPoint {
-    fn at(self) -> DateTime<Utc> {
+    fn at(self) -> Timestamp {
         self.at
     }
 }
 
 impl Timed for AirPoint {
-    fn at(self) -> DateTime<Utc> {
+    fn at(self) -> Timestamp {
         self.at
     }
 }
@@ -687,24 +687,24 @@ fn air_from_hourly(hourly: AirApiHourly) -> Result<Vec<AirPoint>, ProbeError> {
         .collect()
 }
 
-fn timestamp(seconds: i64) -> Result<DateTime<Utc>, ProbeError> {
-    Utc.timestamp_opt(seconds, 0)
-        .single()
-        .ok_or_else(|| ProbeError::Unit("Open-Meteo returned an invalid timestamp".to_owned()))
+fn timestamp(seconds: i64) -> Result<Timestamp, ProbeError> {
+    Timestamp::from_second(seconds)
+        .map_err(|_| ProbeError::Unit("Open-Meteo returned an invalid timestamp".to_owned()))
 }
 
-fn forecast_points<P: Timed>(series: &Series<P>) -> Vec<(u32, P)> {
+fn forecast_points<P: Timed>(series: &Series<P>) -> Vec<(i8, P)> {
+    let zone = TimeZone::system();
     forecast_targets()
         .into_iter()
         .filter_map(|target| {
             series
                 .nearest(target)
-                .map(|point| (point.at().with_timezone(&Local).hour(), point))
+                .map(|point| (point.at().to_zoned_datetime(zone.clone()).hour(), point))
         })
         .collect()
 }
 
-fn forecast_markup<P: Copy>(points: &[(u32, P)], render: impl Fn(P) -> Markup) -> Markup {
+fn forecast_markup<P: Copy>(points: &[(i8, P)], render: impl Fn(P) -> Markup) -> Markup {
     Markup::join(
         "-",
         points.iter().map(|(hour, point)| {
@@ -713,26 +713,24 @@ fn forecast_markup<P: Copy>(points: &[(u32, P)], render: impl Fn(P) -> Markup) -
     )
 }
 
-fn forecast_targets() -> Vec<DateTime<Utc>> {
-    const COUNT: u32 = 6;
-    const STRIDE: u32 = 4;
-    let now = Local::now();
+fn forecast_targets() -> Vec<Timestamp> {
+    const COUNT: i8 = 6;
+    const STRIDE: i8 = 4;
+    let now = ZonedDateTime::now();
     let start = now.hour() / STRIDE * STRIDE + STRIDE;
     (0..COUNT)
         .filter_map(|step| {
             let total = start + step * STRIDE;
-            let date = now.date_naive() + chrono::Duration::days(i64::from(total / 24));
-            Local
-                .from_local_datetime(&date.and_hms_opt(total % 24, 0, 0)?)
-                .single()
-                .map(|local| local.with_timezone(&Utc))
+            let date = now.date().checked_add(i64::from(total / 24).days()).ok()?;
+            let local = date.at(total % 24, 0, 0, 0).to_zoned_datetime(now.time_zone().clone()).ok()?;
+            Some(local.timestamp())
         })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
 
     use super::{
         AirPoint, Aqi, Config, Health, Model, RelativeHumidity, Sample, Series, WeatherPoint, Wmo,
@@ -752,7 +750,7 @@ mod tests {
         .expect("valid coordinates")
     }
 
-    fn weather_point(at: DateTime<Utc>) -> WeatherPoint {
+    fn weather_point(at: Timestamp) -> WeatherPoint {
         WeatherPoint {
             at,
             temperature_c: 20.0,
@@ -816,7 +814,7 @@ mod tests {
     #[test]
     fn feed_failures_are_confined_to_their_metric() {
         let mut model = model();
-        let now = Utc::now();
+        let now = Timestamp::now();
         model.latest = Some(Sample {
             weather: Ok(Series {
                 current: Some(weather_point(now)),
@@ -848,7 +846,7 @@ mod tests {
     #[test]
     fn mouse_generators_reach_the_six_weather_views() {
         let targets = forecast_targets();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut model = model();
         model.latest = Some(Sample {
             weather: Ok(Series {

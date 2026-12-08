@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::Local;
+use jiff::{ZonedDateTime, fmt::strtime};
 use serde::Deserialize;
 use serde_inline_default::serde_inline_default;
 use sysinfo::System;
@@ -60,11 +60,8 @@ impl Gauge for Model {
     const TIMEOUT: Duration = Duration::from_secs(2);
 
     fn new(config: Config) -> Result<Self, String> {
-        if chrono::format::StrftimeItems::new(&config.format)
-            .any(|item| matches!(item, chrono::format::Item::Error))
-        {
-            return Err("invalid strftime format".to_owned());
-        }
+        strtime::format(&config.format, &ZonedDateTime::now())
+            .map_err(|error| format!("invalid strftime format: {error}"))?;
 
         let cpus =
             std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) as f64;
@@ -86,7 +83,7 @@ impl Gauge for Model {
         request: Request,
         _io: &ProbeIo,
     ) -> impl Future<Output = Result<Sample, ProbeError>> + Send {
-        ready(Ok(sample(request)))
+        ready(sample(request))
     }
 
     fn apply(&mut self, reply: Result<Sample, ProbeError>) -> View {
@@ -114,9 +111,12 @@ impl Gauge for Model {
     }
 }
 
-fn sample(request: Request) -> Sample {
-    match request {
-        Request::DateTime(format) => Sample::DateTime(Local::now().format(&format).to_string()),
+fn sample(request: Request) -> Result<Sample, ProbeError> {
+    Ok(match request {
+        Request::DateTime(format) => Sample::DateTime(
+            strtime::format(&format, &ZonedDateTime::now())
+                .map_err(|error| ProbeError::Unit(error.to_string()))?,
+        ),
         Request::Uptime => {
             let load = System::load_average();
             Sample::Uptime {
@@ -124,5 +124,5 @@ fn sample(request: Request) -> Sample {
                 loads: [load.one, load.five, load.fifteen],
             }
         }
-    }
+    })
 }
