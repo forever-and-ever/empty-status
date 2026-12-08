@@ -55,8 +55,10 @@ without changing source. Every source returns the same canonical list of
 limits: an optional account label, an optional reset window, a unit-bearing
 remaining quantity, and an optional reset epoch. Anthropic supplies 5-hour and
 1-week percentages per account, OpenAI a weekly percentage per account, and
-OpenRouter an unwindowed U.S.-dollar balance. Account failures remain visible
-without hiding successful accounts.
+OpenRouter an unwindowed U.S.-dollar balance. A window absent from an account's
+successful read is a limit the provider does not impose, as on plans without a
+5-hour limit, and has no box. Account failures remain visible without hiding
+successful accounts.
 The reset projection renders `no reset` when a provider has no window.
 The border reports only the selected provider: fresh is neutral, stale is
 yellow, and missing or expired is red. Middle click requests fresh data without
@@ -207,10 +209,10 @@ quota caching, cooldowns, and account nicknames. The bar never reads
 subscription credential files or makes subscription HTTP requests. Both
 adapters preserve each account's `capturedAt`, using the oldest capture for
 provider freshness. Cached values survive account refresh failures with
-degraded health; missing windows render unavailable rather than fabricated
-remaining quota. Labels are Codex's saved nickname, email, or account ID, in
-that order; the bar keeps no names of its own. Session status-line caches are
-never read.
+degraded health; windows of an account never read successfully render
+unavailable rather than fabricated remaining quota. Labels are Codex's saved
+nickname, email, or account ID, in that order; the bar keeps no names of its
+own. Session status-line caches are never read.
 
 ## Rendering
 

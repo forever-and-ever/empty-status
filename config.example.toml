@@ -80,7 +80,7 @@ codex_binary = "codex"
 # order, and unlisted accounts are never read; omit it to show every saved
 # account. A selector Codex cannot resolve shows `unavailable`.
 [units.anthropic]
-# 5-hour and weekly boxes per account.
+# 5-hour and weekly boxes per account; a plan without a 5-hour limit has none.
 accounts = ["main", "alt"]
 
 [units.openai]

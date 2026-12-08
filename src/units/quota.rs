@@ -358,7 +358,7 @@ impl Subscription {
         }
     }
 
-    /// Windows the bar shows per account.
+    /// Windows the bar shows per account where the provider imposes them.
     const fn windows(self) -> &'static [Window] {
         match self {
             Self::Anthropic => &[Window::FiveHours, Window::Week],
@@ -403,14 +403,19 @@ impl Subscription {
             failed |= account.error.is_some();
             for &window in windows {
                 let usage = account.window(window);
+                match (captured, usage) {
+                    // A successful read without the window: the provider imposes no such limit.
+                    (Some(_), None) => continue,
+                    (None, Some(_)) => {
+                        return Err(ProbeError::Unit(
+                            "subscription quota has no capture timestamp".to_owned(),
+                        ));
+                    }
+                    _ => {}
+                }
                 let remaining = usage
                     .and_then(|usage| percent(usage.remaining_percent))
                     .map_or(Quantity::Unavailable, Quantity::Percent);
-                if captured.is_none() && !matches!(remaining, Quantity::Unavailable) {
-                    return Err(ProbeError::Unit(
-                        "subscription quota has no capture timestamp".to_owned(),
-                    ));
-                }
                 failed |= matches!(remaining, Quantity::Unavailable);
                 limits.push(Limit {
                     account: Some(account.label().to_owned()),
@@ -1104,13 +1109,14 @@ mod tests {
             Quantity::Percent(62)
         ));
         assert!(snapshot.limits[0].resets_at.is_some());
+        // A successful read without a 5-hour window imposes no 5-hour limit.
         assert!(matches!(
             snapshot.limits[2].remaining,
-            Quantity::Unavailable
+            Quantity::Percent(73)
         ));
         assert!(matches!(
             snapshot.limits[3].remaining,
-            Quantity::Percent(73)
+            Quantity::Unavailable
         ));
         // Codex names each account; a selector it cannot resolve names itself.
         assert_eq!(
@@ -1122,7 +1128,6 @@ mod tests {
             [
                 Some("main"),
                 Some("main"),
-                Some("b@example.com"),
                 Some("b@example.com"),
                 Some("gone"),
                 Some("gone"),
