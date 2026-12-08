@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     fmt,
-    future::Future,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -14,7 +13,7 @@ use serde_inline_default::serde_inline_default;
 use tokio::{
     io::AsyncReadExt,
     process::{Child, Command},
-    time::{Instant, timeout_at},
+    time::Instant,
 };
 
 use crate::{
@@ -25,10 +24,11 @@ use crate::{
         color::{GREY, VIOLET},
         markup::Markup,
     },
-    units::{Cycle, FiniteCycle, MouseOrbit, ProbeError, Reaction, RestorableCycle, error_view},
+    units::{
+        Cycle, FiniteCycle, Gauge, MouseOrbit, ProbeError, Reaction, RestorableCycle, sever,
+    },
 };
 
-pub const TIMEOUT: Duration = Duration::from_secs(10);
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(8);
 const CODEX_TIMEOUT: Duration = Duration::from_secs(6);
 const OPENROUTER_CREDITS_ENDPOINT: &str = "https://openrouter.ai/api/v1/credits";
@@ -178,8 +178,6 @@ pub struct Request {
     /// Declared sources whose cooldowns have elapsed.
     due: Vec<Source>,
 }
-
-pub type Reply = Result<Sample, ProbeError>;
 
 #[derive(Debug)]
 struct Poll {
@@ -476,8 +474,16 @@ impl Quantity {
     }
 }
 
-impl Model {
-    pub fn new(config: Config) -> Result<Self, String> {
+impl Gauge for Model {
+    type Config = Config;
+    type Request = Request;
+    type Sample = Sample;
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    const CADENCE: Duration = Duration::from_mins(1);
+    const CADENCE_FLOOR: Duration = Duration::from_secs(10);
+
+    fn new(config: Config) -> Result<Self, String> {
         let Config {
             label,
             codex_binary,
@@ -520,7 +526,7 @@ impl Model {
         })
     }
 
-    pub fn request(&self, cadence: Duration) -> Request {
+    fn request(&self, cadence: Duration) -> Request {
         let now = Instant::now();
         Request {
             codex_binary: self.codex_binary.clone(),
@@ -540,25 +546,31 @@ impl Model {
         }
     }
 
-    pub fn poll_after(&self, cadence: Duration) -> Duration {
-        let now = Instant::now();
-        self.modes
-            .right()
-            .0
-            .points()
-            .iter()
-            .map(|source| {
-                self.polls
-                    .get(&source.provider())
-                    .map_or(Duration::ZERO, |poll| {
-                        poll.due(cadence).saturating_duration_since(now)
-                    })
-            })
-            .min()
-            .unwrap_or(cadence)
+    async fn probe(request: Request, io: &ProbeIo) -> Result<Sample, ProbeError> {
+        let Request { codex_binary, due } = &request;
+        let deadline = Instant::now() + SOURCE_TIMEOUT;
+        let read = |provider: Provider| async move {
+            let source = due.iter().find(|source| source.provider() == provider)?;
+            let feed = sever(deadline, Box::pin(source.read(codex_binary, io))).await;
+            if let Err(error) = &feed {
+                tracing::warn!(%provider, %error, "quota source failed");
+            }
+            Some((provider, feed))
+        };
+        let (anthropic, openai, openrouter) = tokio::join!(
+            read(Provider::Anthropic),
+            read(Provider::OpenAI),
+            read(Provider::OpenRouter)
+        );
+        Ok(Sample {
+            feeds: [anthropic, openai, openrouter]
+                .into_iter()
+                .flatten()
+                .collect(),
+        })
     }
 
-    pub fn apply(&mut self, reply: Reply) -> View {
+    fn apply(&mut self, reply: Result<Sample, ProbeError>) -> View {
         match reply {
             Ok(mut sample) => {
                 let now = Instant::now();
@@ -587,19 +599,41 @@ impl Model {
                         .or_insert_with(|| Poll::new(now))
                         .record(&Err(ProbeError::Transport(TransportError::Timeout)), now);
                 }
-                error_view(&self.label, error)
+                View::error(&self.label, error)
             }
         }
     }
 
-    pub fn click(&mut self, button: Button) -> Reaction {
+    fn click(&mut self, button: Button) -> Reaction {
         match button {
             Button::Middle => Reaction::Poll,
-            _ if self.modes.act(button) => Reaction::publish(self.render()),
-            _ => Reaction::inert(),
+            _ if self.modes.act(button) => Reaction::Publish(self.render()),
+            _ => Reaction::Inert,
         }
     }
 
+    fn poll_at(&self, _epoch: Instant, now: Instant, cadence: Duration) -> Instant {
+        // The earliest source due, never later than one cadence.
+        let delay = self
+            .modes
+            .right()
+            .0
+            .points()
+            .iter()
+            .map(|source| {
+                self.polls
+                    .get(&source.provider())
+                    .map_or(Duration::ZERO, |poll| {
+                        poll.due(cadence).saturating_duration_since(now)
+                    })
+            })
+            .min()
+            .unwrap_or(cadence);
+        now + delay
+    }
+}
+
+impl Model {
     fn render(&self) -> View {
         let Some(sample) = self.latest.as_ref() else {
             return View::loading(&self.label);
@@ -707,39 +741,6 @@ fn render_reset(limit: &Limit) -> Markup {
             |at| Markup::text(at.format("%a %m-%d %H:%M").to_string()),
         );
     Markup::bracketed(account + Markup::text(format!("{window}@")).fg(GREY) + reset)
-}
-
-pub async fn probe(request: Request, io: &ProbeIo) -> Reply {
-    let Request { codex_binary, due } = &request;
-    let deadline = Instant::now() + SOURCE_TIMEOUT;
-    let read = |provider: Provider| async move {
-        let source = due.iter().find(|source| source.provider() == provider)?;
-        let feed = sever(deadline, Box::pin(source.read(codex_binary, io))).await;
-        if let Err(error) = &feed {
-            tracing::warn!(%provider, %error, "quota source failed");
-        }
-        Some((provider, feed))
-    };
-    let (anthropic, openai, openrouter) = tokio::join!(
-        read(Provider::Anthropic),
-        read(Provider::OpenAI),
-        read(Provider::OpenRouter)
-    );
-    Ok(Sample {
-        feeds: [anthropic, openai, openrouter]
-            .into_iter()
-            .flatten()
-            .collect(),
-    })
-}
-
-async fn sever<T>(
-    deadline: Instant,
-    future: impl Future<Output = Result<T, ProbeError>>,
-) -> Result<T, ProbeError> {
-    timeout_at(deadline, future)
-        .await
-        .map_err(|_| ProbeError::Transport(TransportError::Timeout))?
 }
 
 async fn read_subscription(binary: &Path, subscription: Subscription, accounts: &Accounts) -> Feed {
@@ -976,7 +977,7 @@ mod tests {
     use crate::{
         core::{Button, Health},
         probe_io::TransportError,
-        units::{ProbeError, Reaction},
+        units::{Gauge, ProbeError, Reaction},
     };
 
     const EVERY_PROVIDER: &str = r#"
@@ -1041,15 +1042,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_openrouter_dollars_without_fabricating_a_window() {
-        let envelope = serde_json::from_str::<OpenRouterEnvelope>(
+    fn parses_openrouter_dollars_without_fabricating_a_window() -> anyhow::Result<()> {
+        let snapshot = serde_json::from_str::<OpenRouterEnvelope>(
             r#"{"data":{"total_credits":100.5,"total_usage":25.75}}"#,
-        );
-        assert!(envelope.is_ok());
-        let Ok(envelope) = envelope else { return };
-        let snapshot = envelope.snapshot(Utc::now());
-        assert!(snapshot.is_ok());
-        let Ok(snapshot) = snapshot else { return };
+        )?
+        .snapshot(Utc::now())?;
         assert!(snapshot.limits[0].window.is_none());
         assert!(matches!(
             snapshot.limits[0].remaining,
@@ -1058,6 +1055,7 @@ mod tests {
                 capacity: 100.5,
             }
         ));
+        Ok(())
     }
 
     #[test]

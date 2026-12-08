@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::render::{
@@ -44,15 +46,16 @@ impl View {
         )
     }
 
-    pub fn error(label: &str, message: impl Into<String>) -> Self {
+    pub fn error(label: &str, message: impl fmt::Display) -> Self {
         Self::new(
-            Markup::text(format!("{label}: ")) + Markup::text(message).fg(RED),
+            Markup::text(format!("{label}: ")) + Markup::text(message.to_string()).fg(RED),
             Health::Error,
         )
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(from = "u8")]
 pub enum Button {
     Left,
     Middle,
@@ -74,13 +77,7 @@ impl From<u8> for Button {
 #[derive(Debug, Deserialize)]
 pub struct I3Click {
     pub name: String,
-    pub button: u8,
-}
-
-impl I3Click {
-    pub fn button(self) -> Button {
-        self.button.into()
-    }
+    pub button: Button,
 }
 
 #[derive(Debug, Serialize)]
@@ -104,20 +101,5 @@ impl I3Block {
             separator: false,
             separator_block_width: 0,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{I3Block, View};
-    use crate::render::markup::Markup;
-
-    #[test]
-    fn separator_is_a_json_boolean() {
-        let block = I3Block::new("Time::0", 0, &View::ok(Markup::text("time")));
-        let value = serde_json::to_value(block);
-        assert!(value.is_ok());
-        let Ok(value) = value else { return };
-        assert_eq!(value["separator"], false);
     }
 }

@@ -174,88 +174,56 @@ fn persist(path: &Path, postures: &BTreeMap<String, Posture>) -> io::Result<()> 
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        path::PathBuf,
-        sync::atomic::{AtomicU64, Ordering},
-    };
+    use std::fs;
 
     use super::{SlotIdentity, Store};
     use crate::units::Posture;
 
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-
-    fn path(name: &str) -> PathBuf {
-        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "empty-status-state-{}-{nonce}/{name}",
-            std::process::id()
-        ))
-    }
-
     #[test]
-    fn malformed_state_is_just_empty_state() {
-        let path = path("posture.json");
-        let Some(parent) = path.parent() else { return };
-        assert!(fs::create_dir_all(parent).is_ok());
-        assert!(fs::write(&path, b"rot").is_ok());
-        let store = Store::at(path.clone());
-        assert!(store.get("anything").is_none());
-        assert!(fs::remove_dir_all(parent).is_ok());
-    }
-
-    #[test]
-    fn missing_and_unknown_state_versions_are_just_empty_state() {
-        let path = path("posture.json");
-        assert!(Store::at(path.clone()).get("anything").is_none());
-        let Some(parent) = path.parent() else { return };
-        assert!(fs::create_dir_all(parent).is_ok());
-        assert!(fs::write(&path, br#"{"version":2,"postures":{"time":["Uptime"]}}"#).is_ok());
+    fn unreadable_state_is_just_empty_state() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("posture.json");
         assert!(Store::at(path.clone()).get("time").is_none());
-        assert!(fs::remove_dir_all(parent).is_ok());
+        for rot in [
+            &b"rot"[..],
+            br#"{"version":2,"postures":{"time":["Uptime"]}}"#,
+        ] {
+            fs::write(&path, rot)?;
+            assert!(Store::at(path.clone()).get("time").is_none());
+        }
+        Ok(())
     }
 
     #[test]
-    fn atomic_round_trip_and_failed_write_both_preserve_process_state() {
-        let ledger_path = path("posture.json");
-        let posture = serde_json::from_str::<Posture>(r#"["Uptime"]"#);
-        assert!(posture.is_ok());
-        let Ok(posture) = posture else { return };
-        let mut store = Store::at(ledger_path.clone());
+    fn atomic_round_trip_and_failed_write_both_preserve_process_state() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let posture = serde_json::from_str::<Posture>(r#"["Uptime"]"#)?;
+        let path = root.path().join("posture.json");
+        let mut store = Store::at(path.clone());
         store.record("time".to_owned(), posture.clone());
-        assert_eq!(Store::at(ledger_path.clone()).get("time"), Some(&posture));
-        let Some(parent) = ledger_path.parent() else {
-            return;
-        };
-        assert!(fs::remove_dir_all(parent).is_ok());
+        assert_eq!(Store::at(path).get("time"), Some(&posture));
 
-        let obstruction = path("obstruction");
-        let Some(parent) = obstruction.parent() else {
-            return;
-        };
-        assert!(fs::create_dir_all(parent).is_ok());
-        assert!(fs::write(&obstruction, b"not a directory").is_ok());
+        let obstruction = root.path().join("obstruction");
+        fs::write(&obstruction, b"not a directory")?;
         let mut store = Store::at(obstruction.join("posture.json"));
         store.record("time".to_owned(), posture.clone());
         assert_eq!(store.get("time"), Some(&posture));
-        assert!(fs::remove_dir_all(parent).is_ok());
+        Ok(())
     }
 
     #[test]
-    fn slot_identity_ignores_cadence_and_table_order() {
+    fn slot_identity_ignores_cadence_and_table_order() -> anyhow::Result<()> {
         let a = toml::from_str::<toml::Value>(
             r#"type = "Net"
                interface = "e0"
                poll_interval = 1"#,
-        );
+        )?;
         let b = toml::from_str::<toml::Value>(
             r#"poll_interval = 9
                interface = "e0"
                type = "Net""#,
-        );
-        assert!(a.is_ok());
-        assert!(b.is_ok());
-        let (Ok(a), Ok(b)) = (a, b) else { return };
+        )?;
         assert_eq!(SlotIdentity::from_config(&a), SlotIdentity::from_config(&b));
+        Ok(())
     }
 }

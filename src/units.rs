@@ -1,7 +1,7 @@
 use std::{fmt, future::Future, sync::Arc, time::Duration};
 
-use serde::{Deserialize, Serialize};
-use tokio::time::Instant;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::time::{Instant, timeout_at};
 
 use crate::{
     core::{Button, View},
@@ -16,15 +16,9 @@ macro_rules! cycle {
             $($rest),+
         }
 
-        impl $name {
-            fn advance(&mut self) {
-                *self = cycle!(@match *self; $first; []; $first, $($rest),+);
-            }
-        }
-
         impl $crate::units::Cycle for $name {
             fn advance(&mut self) {
-                $name::advance(self);
+                *self = cycle!(@match *self; $first; []; $first, $($rest),+);
             }
         }
 
@@ -59,10 +53,21 @@ macro_rules! cycle {
 }
 
 macro_rules! persist {
+    ($model:ident) => {
+        impl $crate::units::Persistent for $model {
+            fn posture(&self) -> Option<$crate::units::Posture> {
+                None
+            }
+
+            fn restore(&mut self, _posture: &$crate::units::Posture) -> bool {
+                false
+            }
+        }
+    };
     ($model:ident.$field:ident) => {
         impl $crate::units::Persistent for $model {
-            fn posture(&self) -> $crate::units::Posture {
-                $crate::units::Posture::from_cycle(&self.$field)
+            fn posture(&self) -> Option<$crate::units::Posture> {
+                Some($crate::units::Posture::from_cycle(&self.$field))
             }
 
             fn restore(&mut self, posture: &$crate::units::Posture) -> bool {
@@ -72,8 +77,8 @@ macro_rules! persist {
     };
     ($model:ident.$field:ident, orbit) => {
         impl $crate::units::Persistent for $model {
-            fn posture(&self) -> $crate::units::Posture {
-                $crate::units::Posture::from_orbit(&self.$field)
+            fn posture(&self) -> Option<$crate::units::Posture> {
+                Some($crate::units::Posture::from_orbit(&self.$field))
             }
 
             fn restore(&mut self, posture: &$crate::units::Posture) -> bool {
@@ -83,15 +88,182 @@ macro_rules! persist {
     };
 }
 
-pub mod bat;
-pub mod cpu;
-pub mod disk;
-pub mod mem;
-pub mod net;
-pub mod quota;
-pub mod time;
-pub mod weather;
-pub mod wifi;
+/// The unit registry: each variant names its configuration `type` and its module.
+macro_rules! units {
+    ($($kind:ident($module:ident)),+ $(,)?) => {
+        $(pub mod $module;)+
+
+        #[derive(Debug)]
+        pub enum Unit {
+            $($kind($module::Model)),+
+        }
+
+        #[derive(Debug)]
+        pub enum Request {
+            $($kind(<$module::Model as Gauge>::Request)),+
+        }
+
+        #[derive(Debug)]
+        pub enum Reply {
+            $($kind(Result<<$module::Model as Gauge>::Sample, ProbeError>)),+
+        }
+
+        impl Unit {
+            /// Builds the unit a configuration `type` names, with its canonical cadence.
+            pub fn decode(
+                kind: &str,
+                config: toml::Value,
+                poll_interval: Option<Duration>,
+            ) -> Result<(Self, Duration), String> {
+                match kind {
+                    $(stringify!($kind) => decode::<$module::Model>(config, poll_interval)
+                        .map(|(model, cadence)| (Self::$kind(model), cadence))
+                        .map_err(|error| format!("{kind}: {error}")),)+
+                    _ => Err(format!("unknown unit type `{kind}`")),
+                }
+            }
+
+            pub const fn name(&self) -> &'static str {
+                match self {
+                    $(Self::$kind(_) => stringify!($kind)),+
+                }
+            }
+
+            pub fn request(&self, cadence: Duration) -> Request {
+                match self {
+                    $(Self::$kind(model) => Request::$kind(model.request(cadence))),+
+                }
+            }
+
+            pub fn apply(&mut self, reply: Reply) -> View {
+                match (self, reply) {
+                    $((Self::$kind(model), Reply::$kind(reply)) => model.apply(reply),)+
+                    _ => unreachable!("a reply returns to the unit that requested it"),
+                }
+            }
+
+            pub fn click(&mut self, button: Button) -> Reaction {
+                match self {
+                    $(Self::$kind(model) => model.click(button)),+
+                }
+            }
+
+            pub fn poll_at(&self, epoch: Instant, now: Instant, cadence: Duration) -> Instant {
+                match self {
+                    $(Self::$kind(model) => model.poll_at(epoch, now, cadence)),+
+                }
+            }
+
+            pub fn expires_at(&self) -> Option<Instant> {
+                match self {
+                    $(Self::$kind(model) => model.expires_at()),+
+                }
+            }
+
+            pub fn expire(&mut self, now: Instant) -> Reaction {
+                match self {
+                    $(Self::$kind(model) => model.expire(now)),+
+                }
+            }
+
+            pub fn posture(&self) -> Option<Posture> {
+                match self {
+                    $(Self::$kind(model) => model.posture()),+
+                }
+            }
+
+            pub fn restore(&mut self, posture: &Posture) -> bool {
+                match self {
+                    $(Self::$kind(model) => model.restore(posture)),+
+                }
+            }
+        }
+
+        impl Request {
+            pub async fn execute(self, io: Arc<ProbeIo>) -> Reply {
+                match self {
+                    $(Self::$kind(request) => Reply::$kind(
+                        sever(
+                            Instant::now() + <$module::Model as Gauge>::TIMEOUT,
+                            <$module::Model as Gauge>::probe(request, &io),
+                        )
+                        .await,
+                    ),)+
+                }
+            }
+        }
+    };
+}
+
+units! {
+    Bat(bat),
+    Cpu(cpu),
+    Disk(disk),
+    Mem(mem),
+    Net(net),
+    Quota(quota),
+    Time(time),
+    Weather(weather),
+    Wifi(wifi),
+}
+
+/// One kind of unit: what it reads, how it renders, and how clicks move it.
+pub trait Gauge: Persistent + Sized {
+    type Config: DeserializeOwned;
+    type Request: fmt::Debug + Send + 'static;
+    type Sample: fmt::Debug + Send + 'static;
+
+    /// Bound on one probe, including its blocking I/O.
+    const TIMEOUT: Duration;
+    /// Cadence when `poll_interval` is absent.
+    const CADENCE: Duration = Duration::from_secs(1);
+    /// Least cadence the unit accepts.
+    const CADENCE_FLOOR: Duration = Duration::ZERO;
+
+    fn new(config: Self::Config) -> Result<Self, String>;
+
+    fn request(&self, cadence: Duration) -> Self::Request;
+
+    fn probe(
+        request: Self::Request,
+        io: &ProbeIo,
+    ) -> impl Future<Output = Result<Self::Sample, ProbeError>> + Send;
+
+    fn apply(&mut self, reply: Result<Self::Sample, ProbeError>) -> View;
+
+    fn click(&mut self, button: Button) -> Reaction;
+
+    /// When the next probe falls due after one completes at `now`.
+    fn poll_at(&self, epoch: Instant, now: Instant, cadence: Duration) -> Instant {
+        // Local samples share a phase, not a completion-relative delay.
+        // Strictly advance past now: late probes skip ticks, never replay them.
+        let phase = now.duration_since(epoch).as_nanos() % cadence.as_nanos();
+        now + cadence - Duration::from_nanos(phase as u64)
+    }
+
+    fn expires_at(&self) -> Option<Instant> {
+        None
+    }
+
+    fn expire(&mut self, _now: Instant) -> Reaction {
+        Reaction::Inert
+    }
+}
+
+fn decode<G: Gauge>(
+    config: toml::Value,
+    poll_interval: Option<Duration>,
+) -> Result<(G, Duration), String> {
+    let gauge = G::new(
+        config
+            .try_into()
+            .map_err(|error: toml::de::Error| error.to_string())?,
+    )?;
+    Ok((
+        gauge,
+        poll_interval.unwrap_or(G::CADENCE).max(G::CADENCE_FLOOR),
+    ))
+}
 
 pub trait Cycle {
     fn advance(&mut self);
@@ -102,8 +274,9 @@ pub trait RestorableCycle: Cycle + Clone {
     fn seek(&mut self, point: &str) -> bool;
 }
 
-trait Persistent {
-    fn posture(&self) -> Posture;
+/// Mouse state a unit keeps across restarts; units without any persist nothing.
+pub trait Persistent {
+    fn posture(&self) -> Option<Posture>;
     fn restore(&mut self, posture: &Posture) -> bool;
 }
 
@@ -119,10 +292,8 @@ pub struct FiniteCycle<T> {
 
 impl<T> FiniteCycle<T> {
     pub fn new(first: T, rest: impl IntoIterator<Item = T>) -> Self {
-        let mut points = vec![first];
-        points.extend(rest);
         Self {
-            points: points.into_boxed_slice(),
+            points: std::iter::once(first).chain(rest).collect(),
             focus: 0,
         }
     }
@@ -183,17 +354,14 @@ impl<L: Cycle, R: Cycle> MouseOrbit<L, R> {
 
 impl Posture {
     fn from_cycle<C: RestorableCycle>(cycle: &C) -> Self {
-        Self(vec![cycle.point().to_owned()].into_boxed_slice())
+        Self(Box::new([cycle.point().to_owned()]))
     }
 
     fn from_orbit<L: RestorableCycle, R: RestorableCycle>(orbit: &MouseOrbit<L, R>) -> Self {
-        Self(
-            vec![
-                orbit.left.point().to_owned(),
-                orbit.right.point().to_owned(),
-            ]
-            .into_boxed_slice(),
-        )
+        Self(Box::new([
+            orbit.left.point().to_owned(),
+            orbit.right.point().to_owned(),
+        ]))
     }
 
     fn restore_cycle<C: RestorableCycle>(&self, cycle: &mut C) -> bool {
@@ -260,229 +428,14 @@ pub enum Reaction {
     Publish(View),
 }
 
-impl Reaction {
-    pub const fn inert() -> Self {
-        Self::Inert
-    }
-
-    pub const fn refresh() -> Self {
-        Self::Refresh
-    }
-
-    pub const fn publish(view: View) -> Self {
-        Self::Publish(view)
-    }
-}
-
-#[derive(Debug)]
-pub enum Unit {
-    Bat(bat::Model),
-    Cpu(cpu::Model),
-    Disk(disk::Model),
-    Mem(mem::Model),
-    Net(net::Model),
-    Quota(quota::Model),
-    Time(time::Model),
-    Weather(weather::Model),
-    Wifi(wifi::Model),
-}
-
-#[derive(Debug)]
-pub enum Request {
-    Bat(bat::Request),
-    Cpu(cpu::Request),
-    Disk(disk::Request),
-    Mem(mem::Request),
-    Net(net::Request),
-    Quota(quota::Request),
-    Time(time::Request),
-    Weather(weather::Request),
-    Wifi(wifi::Request),
-}
-
-#[derive(Debug)]
-pub enum Reply {
-    Bat(bat::Reply),
-    Cpu(cpu::Reply),
-    Disk(disk::Reply),
-    Mem(mem::Reply),
-    Net(net::Reply),
-    Quota(quota::Reply),
-    Time(time::Reply),
-    Weather(weather::Reply),
-    Wifi(wifi::Reply),
-}
-
-impl Unit {
-    pub const fn name(&self) -> &'static str {
-        match self {
-            Self::Bat(_) => "Bat",
-            Self::Cpu(_) => "Cpu",
-            Self::Disk(_) => "Disk",
-            Self::Mem(_) => "Mem",
-            Self::Net(_) => "Net",
-            Self::Quota(_) => "Quota",
-            Self::Time(_) => "Time",
-            Self::Weather(_) => "Weather",
-            Self::Wifi(_) => "Wifi",
-        }
-    }
-
-    pub fn initial_view(&self) -> View {
-        View::loading(&self.name().to_ascii_lowercase())
-    }
-
-    pub fn canonical_cadence(&self, requested: Duration) -> Duration {
-        let floor = match self {
-            Self::Quota(_) => Duration::from_secs(10),
-            Self::Weather(_) => Duration::from_mins(2),
-            Self::Bat(_)
-            | Self::Cpu(_)
-            | Self::Disk(_)
-            | Self::Mem(_)
-            | Self::Net(_)
-            | Self::Time(_)
-            | Self::Wifi(_) => Duration::ZERO,
-        };
-        requested.max(floor)
-    }
-
-    pub fn poll_at(&self, epoch: Instant, now: Instant, cadence: Duration) -> Instant {
-        match self {
-            Self::Quota(model) => now + model.poll_after(cadence),
-            Self::Weather(_) => now + cadence,
-            // Local samples share a phase, not a completion-relative delay.
-            // Strictly advance past now: late probes skip ticks, never replay them.
-            _ => {
-                let phase = now.duration_since(epoch).as_nanos() % cadence.as_nanos();
-                now + cadence - Duration::from_nanos(phase as u64)
-            }
-        }
-    }
-
-    pub const fn expires_at(&self) -> Option<Instant> {
-        match self {
-            Self::Mem(model) => model.expires_at(),
-            _ => None,
-        }
-    }
-
-    pub fn expire(&mut self, now: Instant) -> Reaction {
-        match self {
-            Self::Mem(model) => model.expire(now),
-            _ => Reaction::Inert,
-        }
-    }
-
-    pub fn request(&self, cadence: Duration) -> Request {
-        match self {
-            Self::Bat(model) => Request::Bat(model.request()),
-            Self::Cpu(model) => Request::Cpu(model.request()),
-            Self::Disk(model) => Request::Disk(model.request()),
-            Self::Mem(model) => Request::Mem(model.request()),
-            Self::Net(model) => Request::Net(model.request()),
-            Self::Quota(model) => Request::Quota(model.request(cadence)),
-            Self::Time(model) => Request::Time(model.request()),
-            Self::Weather(model) => Request::Weather(model.request()),
-            Self::Wifi(model) => Request::Wifi(model.request()),
-        }
-    }
-
-    pub fn apply(&mut self, reply: Reply) -> Result<View, &'static str> {
-        match (self, reply) {
-            (Self::Bat(model), Reply::Bat(reply)) => Ok(model.apply(reply)),
-            (Self::Cpu(model), Reply::Cpu(reply)) => Ok(model.apply(reply)),
-            (Self::Disk(model), Reply::Disk(reply)) => Ok(model.apply(reply)),
-            (Self::Mem(_), Reply::Mem(reply)) => Ok(mem::Model::apply(reply)),
-            (Self::Net(model), Reply::Net(reply)) => Ok(model.apply(reply)),
-            (Self::Quota(model), Reply::Quota(reply)) => Ok(model.apply(reply)),
-            (Self::Time(model), Reply::Time(reply)) => Ok(model.apply(reply)),
-            (Self::Weather(model), Reply::Weather(reply)) => Ok(model.apply(reply)),
-            (Self::Wifi(model), Reply::Wifi(reply)) => Ok(model.apply(reply)),
-            _ => Err("unit/request registry invariant violated"),
-        }
-    }
-
-    pub fn click(&mut self, button: Button) -> Reaction {
-        match self {
-            Self::Bat(model) => model.click(button),
-            Self::Cpu(model) => model.click(button),
-            Self::Disk(_) => disk::Model::click(button),
-            Self::Mem(model) => model.click(button),
-            Self::Net(model) => model.click(button),
-            Self::Quota(model) => model.click(button),
-            Self::Time(model) => model.click(button),
-            Self::Weather(model) => model.click(button),
-            Self::Wifi(model) => model.click(button),
-        }
-    }
-
-    pub fn posture(&self) -> Option<Posture> {
-        match self {
-            Self::Bat(model) => Some(model.posture()),
-            Self::Cpu(model) => Some(model.posture()),
-            Self::Disk(_) => None,
-            Self::Mem(model) => Some(model.posture()),
-            Self::Net(model) => Some(model.posture()),
-            Self::Quota(model) => Some(model.posture()),
-            Self::Time(model) => Some(model.posture()),
-            Self::Weather(model) => Some(model.posture()),
-            Self::Wifi(model) => Some(model.posture()),
-        }
-    }
-
-    pub fn restore(&mut self, posture: &Posture) -> bool {
-        match self {
-            Self::Bat(model) => model.restore(posture),
-            Self::Cpu(model) => model.restore(posture),
-            Self::Disk(_) => false,
-            Self::Mem(model) => model.restore(posture),
-            Self::Net(model) => model.restore(posture),
-            Self::Quota(model) => model.restore(posture),
-            Self::Time(model) => model.restore(posture),
-            Self::Weather(model) => model.restore(posture),
-            Self::Wifi(model) => model.restore(posture),
-        }
-    }
-}
-
-async fn within<T>(
-    limit: Duration,
-    probe: impl Future<Output = Result<T, ProbeError>>,
-) -> Result<T, ProbeError> {
-    tokio::time::timeout(limit, probe)
+/// Bounds `future` by `deadline`; dropping it on expiry cancels its work.
+pub async fn sever<T, E: From<TransportError>>(
+    deadline: Instant,
+    future: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    timeout_at(deadline, future)
         .await
-        .map_err(|_| ProbeError::Transport(TransportError::Timeout))?
-}
-
-impl Request {
-    pub async fn execute(self, io: Arc<ProbeIo>) -> Reply {
-        match self {
-            Self::Bat(request) => Reply::Bat(within(bat::TIMEOUT, bat::probe(request, &io)).await),
-            Self::Cpu(request) => Reply::Cpu(within(cpu::TIMEOUT, cpu::probe(request, &io)).await),
-            Self::Disk(request) => {
-                Reply::Disk(within(disk::TIMEOUT, disk::probe(request, &io)).await)
-            }
-            Self::Mem(request) => Reply::Mem(within(mem::TIMEOUT, mem::probe(request, &io)).await),
-            Self::Net(request) => Reply::Net(within(net::TIMEOUT, net::probe(request, &io)).await),
-            Self::Quota(request) => {
-                Reply::Quota(within(quota::TIMEOUT, quota::probe(request, &io)).await)
-            }
-            Self::Time(request) => {
-                Reply::Time(within(time::TIMEOUT, time::probe(request, &io)).await)
-            }
-            Self::Weather(request) => {
-                Reply::Weather(within(weather::TIMEOUT, weather::probe(request, &io)).await)
-            }
-            Self::Wifi(request) => {
-                Reply::Wifi(within(wifi::TIMEOUT, wifi::probe(request, &io)).await)
-            }
-        }
-    }
-}
-
-pub fn error_view(label: &str, error: ProbeError) -> View {
-    View::error(label, error.to_string())
+        .unwrap_or_else(|_| Err(TransportError::Timeout.into()))
 }
 
 pub fn positive_duration(name: &str, seconds: f64) -> Result<Duration, String> {
@@ -499,14 +452,15 @@ pub fn positive_duration(name: &str, seconds: f64) -> Result<Duration, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Button, Cycle, FiniteCycle, MouseOrbit, Posture};
+    use std::time::Duration;
+
+    use tokio::time::Instant;
+
+    use super::{Button, Cycle, FiniteCycle, Gauge, MouseOrbit, Posture, mem};
 
     #[test]
     fn local_poll_phase_survives_delays_and_skips_missed_ticks() {
-        use std::time::Duration;
-        use tokio::time::Instant;
-
-        let unit = super::Unit::Mem(super::mem::Model::new(super::mem::Config {}));
+        let unit = mem::Model::new(mem::Config {}).expect("mem has no invalid config");
         let epoch = Instant::now();
         for cadence in [
             Duration::from_nanos(1),
@@ -588,26 +542,21 @@ mod tests {
     }
 
     #[test]
-    fn named_posture_restores_an_orbit_atomically() {
+    fn named_posture_restores_an_orbit_atomically() -> anyhow::Result<()> {
         let mut source = MouseOrbit::new(Bit::Zero, Trit::Zero);
         assert!(source.act(Button::Left));
         assert!(source.act(Button::Right));
         assert!(source.act(Button::Right));
-        let encoded = serde_json::to_string(&Posture::from_orbit(&source));
-        assert!(encoded.is_ok());
-        let Ok(encoded) = encoded else { return };
-        let posture = serde_json::from_str::<Posture>(&encoded);
-        assert!(posture.is_ok());
-        let Ok(posture) = posture else { return };
+        let encoded = serde_json::to_string(&Posture::from_orbit(&source))?;
+        let posture = serde_json::from_str::<Posture>(&encoded)?;
         let mut restored = MouseOrbit::new(Bit::Zero, Trit::Zero);
         assert!(posture.restore_orbit(&mut restored));
         assert_eq!(restored, source);
 
-        let invalid = serde_json::from_str::<Posture>(r#"["One","Vanished"]"#);
-        assert!(invalid.is_ok());
-        let Ok(invalid) = invalid else { return };
+        let invalid = serde_json::from_str::<Posture>(r#"["One","Vanished"]"#)?;
         let original = restored;
         assert!(!invalid.restore_orbit(&mut restored));
         assert_eq!(restored, original);
+        Ok(())
     }
 }

@@ -13,8 +13,8 @@ plugin seams.
    one immediate rerun; repeated clicks cannot create an unbounded queue.
 3. Every probe has a unit-specific timeout. Dropping a subprocess probe kills
    its child.
-4. After startup restoration, unit state changes only in `Model::apply`,
-   `Model::click`, and `Model::expire`.
+4. After startup restoration, unit state changes only in `Gauge::apply`,
+   `Gauge::click`, and `Gauge::expire`.
 5. External data crosses the reducer boundary as a unit-specific `Sample`,
    never as an untyped effect payload.
 6. Pango escaping occurs exactly once, when flat `Markup` runs are formatted.
@@ -120,19 +120,17 @@ and quota retains its provider-specific cooldown deadlines.
 
 ## Closed algebra
 
-`src/units.rs` declares exhaustive `Unit`, `Request`, and `Reply` enums. Adding a
-unit requires extending all three registries; there is deliberately no external
-unit fiction.
+`src/units.rs` holds the closed registry `units! { Bat(bat), … }`. It generates
+the exhaustive `Unit`, `Request`, and `Reply` enums and their dispatch; each
+variant name is the configuration `type`. Adding a unit adds one registry entry
+and one `Gauge` implementation; there is deliberately no external unit fiction.
 
-Each unit module defines:
-
-- `Config`: its strict TOML schema.
-- `Model`: durable reducer state.
-- `Request`: owned inputs for one probe.
-- `Sample`: the typed fact returned by that probe.
-- `request`, `apply`, and `click`: the unit transition surface.
-- `expires_at` and `expire`, where needed: a timed posture transition.
-- `probe`: the impure adapter that acquires a `Sample`.
+Each unit module defines `Config`, its strict TOML schema; `Model`, durable
+reducer state; `Request`, owned inputs for one probe; and `Sample`, the typed
+fact that probe returns. Its `Gauge` implementation declares the probe timeout,
+default cadence, and cadence floor, and supplies `new`, `request`, `probe` (the
+impure adapter), `apply`, and `click`; `poll_at`, `expires_at`, and `expire`
+override phase-locked polling and timed posture where needed.
 
 `Request::execute` is the sole dispatcher and applies every timeout. Filesystem,
 symlink, HTTP, and blocking-thread operations use the narrow `ProbeIo` adapter.
@@ -233,9 +231,10 @@ bog-brown, corpse-purple gradient without imposing a health classification.
 ## Errors
 
 Probe failures are either `TransportError` or a unit-owned message in
-`ProbeError::Unit`. Registry mismatches and task failures are reactor invariant
-faults. All become explicit error `View`s; no probe failure deletes a slot or
-terminates the bar.
+`ProbeError::Unit`. Both render as explicit error `View`s, as does a cancelled
+or panicked probe task, which is then rescheduled. No probe failure deletes a
+slot or terminates the bar. A reply returning to another kind of unit is
+unreachable.
 
 ## Configuration
 

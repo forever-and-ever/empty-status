@@ -10,12 +10,11 @@ use serde::Deserialize;
 use crate::{
     core::{Button, View},
     display::{color_by_percent, color_by_thresholds},
-    probe_io::ProbeIo,
+    probe_io::{ProbeIo, TransportError},
     render::{color::VIOLET, markup::Markup},
-    units::{ProbeError, Reaction, error_view},
+    units::{Cycle, Gauge, ProbeError, Reaction},
 };
 
-pub const TIMEOUT: Duration = Duration::from_secs(3);
 const PROC_STAT: &str = "/proc/stat";
 const KNOWN_CPU_HWMON_NAMES: &[&str] = &["coretemp", "k10temp"];
 
@@ -65,27 +64,47 @@ struct CpuTimes {
     kernel: u64,
 }
 
-pub type Reply = Result<Sample, ProbeError>;
+impl Gauge for Model {
+    type Config = Config;
+    type Request = Request;
+    type Sample = Sample;
 
-impl Model {
-    pub fn new(_config: Config) -> Self {
-        Self {
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    const CADENCE: Duration = Duration::from_millis(333);
+
+    fn new(Config {}: Config) -> Result<Self, String> {
+        Ok(Self {
             mode: Mode::Combined,
             previous: None,
             sensors: Sensors::default(),
-        }
+        })
     }
 
-    pub fn request(&self) -> Request {
+    fn request(&self, _cadence: Duration) -> Request {
         Request {
             sensors: self.sensors.clone(),
         }
     }
 
-    pub fn apply(&mut self, reply: Reply) -> View {
+    async fn probe(mut request: Request, io: &ProbeIo) -> Result<Sample, ProbeError> {
+        io.blocking(move || {
+            let stat = fs::read(PROC_STAT).map_err(TransportError::from)?;
+            let times = parse_times(&stat)?;
+            request
+                .sensors
+                .refresh(Path::new("/sys/class/hwmon"), Instant::now());
+            Ok(Sample {
+                times,
+                sensors: request.sensors,
+            })
+        })
+        .await?
+    }
+
+    fn apply(&mut self, reply: Result<Sample, ProbeError>) -> View {
         let sample = match reply {
             Ok(sample) => sample,
-            Err(error) => return error_view("cpu", error),
+            Err(error) => return View::error("cpu", error),
         };
         self.sensors = sample.sensors;
         let Some(previous) = self.previous.replace(sample.times) else {
@@ -133,25 +152,10 @@ impl Model {
         )
     }
 
-    pub fn click(&mut self, _button: Button) -> Reaction {
+    fn click(&mut self, _button: Button) -> Reaction {
         self.mode.advance();
-        Reaction::refresh()
+        Reaction::Refresh
     }
-}
-
-pub async fn probe(mut request: Request, io: &ProbeIo) -> Reply {
-    io.blocking(move || {
-        let stat = fs::read(PROC_STAT).map_err(crate::probe_io::TransportError::from)?;
-        let times = parse_times(&stat)?;
-        request
-            .sensors
-            .refresh(Path::new("/sys/class/hwmon"), Instant::now());
-        Ok(Sample {
-            times,
-            sensors: request.sensors,
-        })
-    })
-    .await?
 }
 
 fn parse_times(stat: &[u8]) -> Result<CpuTimes, ProbeError> {
@@ -273,13 +277,13 @@ mod tests {
     }
 
     #[test]
-    fn excludes_guest_counters_from_total() {
-        let times = parse_times(b"cpu  10 2 3 100 5 7 11 13 1000 1000\n");
-        assert!(times.is_ok());
-        let Ok(times) = times else { return };
+    fn excludes_guest_counters_from_total() -> anyhow::Result<()> {
+        // Guest time is already counted in user and nice; summing it double-counts.
+        let times = parse_times(b"cpu  10 2 3 100 5 7 11 13 1000 1000\n")?;
         assert_eq!(times.total, 151);
         assert_eq!(times.busy, 46);
         assert_eq!(times.user, 12);
         assert_eq!(times.kernel, 21);
+        Ok(())
     }
 }

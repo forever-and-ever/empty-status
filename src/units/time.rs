@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::{
+    future::{Future, ready},
+    time::Duration,
+};
 
 use chrono::Local;
 use serde::Deserialize;
@@ -10,10 +13,8 @@ use crate::{
     display::{color_by_thresholds, format_duration},
     probe_io::ProbeIo,
     render::markup::Markup,
-    units::{ProbeError, Reaction, error_view},
+    units::{Cycle, Gauge, ProbeError, Reaction},
 };
-
-pub const TIMEOUT: Duration = Duration::from_secs(2);
 
 cycle!(
     enum Mode {
@@ -51,10 +52,14 @@ pub enum Sample {
     Uptime { seconds: u64, loads: [f64; 3] },
 }
 
-pub type Reply = Result<Sample, ProbeError>;
+impl Gauge for Model {
+    type Config = Config;
+    type Request = Request;
+    type Sample = Sample;
 
-impl Model {
-    pub fn new(config: Config) -> Result<Self, String> {
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    fn new(config: Config) -> Result<Self, String> {
         if chrono::format::StrftimeItems::new(&config.format)
             .any(|item| matches!(item, chrono::format::Item::Error))
         {
@@ -70,14 +75,21 @@ impl Model {
         })
     }
 
-    pub fn request(&self) -> Request {
+    fn request(&self, _cadence: Duration) -> Request {
         match self.mode {
             Mode::DateTime => Request::DateTime(self.format.clone()),
             Mode::Uptime => Request::Uptime,
         }
     }
 
-    pub fn apply(&mut self, reply: Reply) -> View {
+    fn probe(
+        request: Request,
+        _io: &ProbeIo,
+    ) -> impl Future<Output = Result<Sample, ProbeError>> + Send {
+        ready(Ok(sample(request)))
+    }
+
+    fn apply(&mut self, reply: Result<Sample, ProbeError>) -> View {
         match reply {
             Ok(Sample::DateTime(datetime)) => View::ok(Markup::text(datetime)),
             Ok(Sample::Uptime { seconds, loads }) => {
@@ -92,18 +104,18 @@ impl Model {
                         + Markup::bracketed(Markup::join("/", loads)),
                 )
             }
-            Err(error) => error_view("time", error),
+            Err(error) => View::error("time", error),
         }
     }
 
-    pub fn click(&mut self, _button: Button) -> Reaction {
+    fn click(&mut self, _button: Button) -> Reaction {
         self.mode.advance();
-        Reaction::refresh()
+        Reaction::Refresh
     }
 }
 
-pub async fn probe(request: Request, _io: &ProbeIo) -> Reply {
-    Ok(match request {
+fn sample(request: Request) -> Sample {
+    match request {
         Request::DateTime(format) => Sample::DateTime(Local::now().format(&format).to_string()),
         Request::Uptime => {
             let load = System::load_average();
@@ -112,5 +124,5 @@ pub async fn probe(request: Request, _io: &ProbeIo) -> Reply {
                 loads: [load.one, load.five, load.fifteen],
             }
         }
-    })
+    }
 }

@@ -16,9 +16,7 @@ cd "$root"
 
 cargo install --locked --force --path . --root "$cell/prefix"
 binary=$cell/prefix/bin/empty-status
-companion=$cell/prefix/bin/empty-status-claude-statusline
 test -x "$binary"
-test ! -e "$companion"
 
 mkdir -p "$cell/home" "$cell/config" "$cell/state"
 HOME=$cell/home \
@@ -48,5 +46,4 @@ mkdir -p "$cell/state/empty-status"
 printf '%s\n' preserved >"$cell/state/empty-status/uninstall-sentinel"
 cargo uninstall --root "$cell/prefix" empty-status
 test ! -e "$binary"
-test ! -e "$companion"
 test -f "$cell/state/empty-status/uninstall-sentinel"

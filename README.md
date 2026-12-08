@@ -184,11 +184,6 @@ backoff. HTTP `Retry-After` can extend the wait. Middle click does not bypass
 deadlines. Failed requests retain the last successful sample without refreshing
 its timestamp. These are metadata requests, not inference.
 
-Remove `empty-status-claude-statusline` or `empty-status ingest-claude` calls
-from Claude status-line scripts/settings. The helper and its Cargo feature have
-been removed; the old `empty-status/claude-rate-limits.json` cache is ignored and
-may be deleted.
-
 The OpenRouter source reads a management key from the absolute `token_file`
 named in configuration. The key is reread for every probe and is never emitted
 to the status line or log.
@@ -221,17 +216,18 @@ performs external networking.
 
 ## Develop
 
-[`SPEC.md`](SPEC.md) states the architecture and invariants. The canonical gate
-formats, lints, tests, and builds documentation:
+[`SPEC.md`](SPEC.md) states the architecture and invariants. The gate
+canonicalizes, formats, lints, and tests; `verify` never writes, and `deep`
+adds documentation:
 
 ```sh
-python3 scripts/check.py deep
+./check.py [check|verify|deep|fix]
 ```
 
 Install the working tree into `~/.local/bin` after a completed change:
 
 ```sh
-python3 scripts/install.py
+cargo install --locked --path .
 ```
 
 ## License

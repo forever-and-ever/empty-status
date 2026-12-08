@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use serde_inline_default::serde_inline_default;
 
 use crate::{
@@ -13,11 +13,10 @@ use crate::{
         color::{BLUE, ORANGE},
         markup::Markup,
     },
-    units::{ProbeError, Reaction, error_view, positive_duration},
-    util::Ema,
+    units::{Gauge, ProbeError, Reaction, positive_duration},
+    util::{Ema, rate},
 };
 
-pub const TIMEOUT: Duration = Duration::from_secs(3);
 const BLOCK_ROOT: &str = "/sys/class/block";
 const BARS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
@@ -46,7 +45,8 @@ struct RawConfig {
     read_peak_ref: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "RawConfig")]
 pub struct Config {
     selector: Selector,
     smoothing_sec: f64,
@@ -65,6 +65,8 @@ pub struct Model {
     read_rate: Ema,
     write_rate: Ema,
 }
+
+persist!(Model);
 
 #[derive(Debug)]
 pub struct Request {
@@ -88,28 +90,16 @@ struct Counters {
     written_bytes: u64,
 }
 
-pub type Reply = Result<Sample, ProbeError>;
+impl TryFrom<RawConfig> for Config {
+    type Error = &'static str;
 
-impl<'de> Deserialize<'de> for Config {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = RawConfig::deserialize(deserializer)?;
+    fn try_from(raw: RawConfig) -> Result<Self, Self::Error> {
         let selector = match (raw.disk, raw.partlabel, raw.partuuid) {
             (Some(value), None, None) => Selector::Name(value),
             (None, Some(value), None) => Selector::PartLabel(value),
             (None, None, Some(value)) => Selector::PartUuid(value),
-            (None, None, None) => {
-                return Err(serde::de::Error::custom(
-                    "set exactly one of disk, partlabel, or partuuid",
-                ));
-            }
-            _ => {
-                return Err(serde::de::Error::custom(
-                    "disk selectors are mutually exclusive",
-                ));
-            }
+            (None, None, None) => return Err("set exactly one of disk, partlabel, or partuuid"),
+            _ => return Err("disk selectors are mutually exclusive"),
         };
         Ok(Self {
             selector,
@@ -120,9 +110,16 @@ impl<'de> Deserialize<'de> for Config {
     }
 }
 
-impl Model {
-    pub fn new(config: Config) -> Result<Self, String> {
-        let label = selector_value(&config.selector);
+impl Gauge for Model {
+    type Config = Config;
+    type Request = Request;
+    type Sample = Sample;
+
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    const CADENCE: Duration = Duration::from_millis(333);
+
+    fn new(config: Config) -> Result<Self, String> {
+        let label = config.selector.value().to_owned();
         if label.is_empty() || label.contains('/') {
             return Err("disk selector must be one nonempty path component".to_owned());
         }
@@ -147,14 +144,24 @@ impl Model {
         })
     }
 
-    pub fn request(&self) -> Request {
+    fn request(&self, _cadence: Duration) -> Request {
         Request {
             selector: self.selector.clone(),
             resolved: self.resolved.clone(),
         }
     }
 
-    pub fn apply(&mut self, reply: Reply) -> View {
+    async fn probe(request: Request, io: &ProbeIo) -> Result<Sample, ProbeError> {
+        if let Some(name) = request.resolved
+            && let Ok(sample) = read_stat(name, false, io).await
+        {
+            return Ok(sample);
+        }
+        let name = resolve_name(&request.selector, io).await?;
+        read_stat(name, true, io).await
+    }
+
+    fn apply(&mut self, reply: Result<Sample, ProbeError>) -> View {
         let sample = match reply {
             Ok(sample) => sample,
             Err(error) => {
@@ -162,7 +169,7 @@ impl Model {
                 self.previous = None;
                 self.read_rate.reset();
                 self.write_rate.reset();
-                return error_view(&format!("disk {}", self.label), error);
+                return View::error(&format!("disk {}", self.label), error);
             }
         };
         if sample.rediscovered || self.resolved.as_ref() != Some(&sample.resolved) {
@@ -197,22 +204,24 @@ impl Model {
         )
     }
 
-    pub const fn click(_button: Button) -> Reaction {
-        Reaction::inert()
+    fn click(&mut self, _button: Button) -> Reaction {
+        Reaction::Inert
     }
 }
 
-pub async fn probe(request: Request, io: &ProbeIo) -> Reply {
-    if let Some(name) = request.resolved
-        && let Ok(sample) = read_stat(name, false, io).await
-    {
-        return Ok(sample);
+impl Selector {
+    fn value(&self) -> &str {
+        match self {
+            Self::Name(value) | Self::PartLabel(value) | Self::PartUuid(value) => value,
+        }
     }
-    let name = resolve_name(&request.selector, io).await?;
-    read_stat(name, true, io).await
 }
 
-async fn read_stat(resolved: String, rediscovered: bool, io: &ProbeIo) -> Reply {
+async fn read_stat(
+    resolved: String,
+    rediscovered: bool,
+    io: &ProbeIo,
+) -> Result<Sample, ProbeError> {
     let stat = io.read(format!("{BLOCK_ROOT}/{resolved}/stat")).await?;
     let (read_sectors, written_sectors) = parse_stat(&stat)?;
     // Linux diskstats counts fixed 512-byte sectors, including on 4Kn devices.
@@ -246,14 +255,6 @@ async fn resolve_link(kind: &str, value: &str, io: &ProbeIo) -> Result<String, P
         .ok_or_else(|| ProbeError::Unit("disk selector resolved to an invalid name".to_owned()))
 }
 
-fn selector_value(selector: &Selector) -> String {
-    match selector {
-        Selector::Name(value) | Selector::PartLabel(value) | Selector::PartUuid(value) => {
-            value.clone()
-        }
-    }
-}
-
 fn parse_stat(bytes: &[u8]) -> Result<(u64, u64), ProbeError> {
     let mut fields = str::from_utf8(bytes)
         .map_err(|error| ProbeError::Unit(format!("invalid disk stat encoding: {error}")))?
@@ -269,14 +270,6 @@ fn parse_stat(bytes: &[u8]) -> Result<(u64, u64), ProbeError> {
         .parse()
         .map_err(|error| ProbeError::Unit(format!("invalid disk write counter: {error}")))?;
     Ok((read, written))
-}
-
-fn rate(current: u64, previous: u64, elapsed: f64) -> f64 {
-    if elapsed > 0.0 {
-        current.saturating_sub(previous) as f64 / elapsed
-    } else {
-        0.0
-    }
 }
 
 fn bar(value: f64, peak: f64) -> &'static str {

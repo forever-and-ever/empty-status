@@ -11,10 +11,8 @@ use crate::{
         color::{BROWN, GREEN, RED, VIOLET},
         markup::Markup,
     },
-    units::{ProbeError, Reaction, error_view},
+    units::{Cycle, Gauge, ProbeError, Reaction},
 };
-
-pub const TIMEOUT: Duration = Duration::from_secs(3);
 
 cycle!(
     enum Mode {
@@ -50,10 +48,14 @@ pub enum Sample {
     Connected { ssid: String, signal: u8 },
 }
 
-pub type Reply = Result<Sample, ProbeError>;
+impl Gauge for Model {
+    type Config = Config;
+    type Request = Request;
+    type Sample = Sample;
 
-impl Model {
-    pub fn new(config: Config) -> Result<Self, String> {
+    const TIMEOUT: Duration = Duration::from_secs(3);
+
+    fn new(config: Config) -> Result<Self, String> {
         if config.interface.is_empty() {
             return Err("interface must not be empty".to_owned());
         }
@@ -63,13 +65,17 @@ impl Model {
         })
     }
 
-    pub fn request(&self) -> Request {
+    fn request(&self, _cadence: Duration) -> Request {
         Request {
             interface: self.interface.clone(),
         }
     }
 
-    pub fn apply(&mut self, reply: Reply) -> View {
+    async fn probe(request: Request, io: &ProbeIo) -> Result<Sample, ProbeError> {
+        Ok(io.blocking(move || read_wifi(&request.interface)).await?)
+    }
+
+    fn apply(&mut self, reply: Result<Sample, ProbeError>) -> View {
         match reply {
             Ok(Sample::NoNetlink) => View::new(
                 Markup::text("wifi ") + Markup::text("no netlink").fg(VIOLET),
@@ -99,20 +105,14 @@ impl Model {
                             .fg(color_by_percent_remaining(f64::from(signal))),
                 )
             }
-            Err(error) => error_view("wifi", error),
+            Err(error) => View::error("wifi", error),
         }
     }
 
-    pub fn click(&mut self, _button: Button) -> Reaction {
+    fn click(&mut self, _button: Button) -> Reaction {
         self.mode.advance();
-        Reaction::refresh()
+        Reaction::Refresh
     }
-}
-
-pub async fn probe(request: Request, io: &ProbeIo) -> Reply {
-    io.blocking(move || read_wifi(&request.interface))
-        .await
-        .map_err(Into::into)
 }
 
 fn read_wifi(interface_name: &str) -> Sample {

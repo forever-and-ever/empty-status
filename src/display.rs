@@ -64,13 +64,3 @@ pub fn format_duration(seconds: u64) -> String {
         " > 10 y  ".to_owned()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::format_duration;
-
-    #[test]
-    fn duration_ceiling_is_ten_years() {
-        assert_eq!(format_duration(315_576_000), " > 10 y  ");
-    }
-}

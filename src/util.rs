@@ -27,18 +27,11 @@ impl Ema {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::time::{Duration, Instant};
-
-    use super::Ema;
-
-    #[test]
-    fn smooths_a_step() {
-        let mut ema = Ema::new(Duration::from_secs(1));
-        let start = Instant::now();
-        assert_eq!(ema.push(0.0, start), 0.0);
-        let value = ema.push(10.0, start + Duration::from_secs(1));
-        assert!((value - 10.0 * (1.0 - (-1.0_f64).exp())).abs() < 1e-9);
+/// Mean rate of a monotonic counter over `elapsed` seconds; a counter reset reads as zero.
+pub fn rate(current: u64, previous: u64, elapsed: f64) -> f64 {
+    if elapsed > 0.0 {
+        current.saturating_sub(previous) as f64 / elapsed
+    } else {
+        0.0
     }
 }

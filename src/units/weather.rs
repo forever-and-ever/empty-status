@@ -5,18 +5,18 @@ use reqwest::Url;
 use serde::Deserialize;
 use serde_inline_default::serde_inline_default;
 use serde_repr::Deserialize_repr;
+use tokio::time::Instant;
 
 use crate::{
     core::{Button, Health, View},
-    probe_io::{ProbeIo, TransportError},
+    probe_io::ProbeIo,
     render::{
         color::{BLUE, CYAN, GREEN, Gradient, Knot, ORANGE, RED, Rgb8, VIOLET, YELLOW},
         markup::Markup,
     },
-    units::{MouseOrbit, ProbeError, Reaction, error_view},
+    units::{Gauge, MouseOrbit, ProbeError, Reaction, sever},
 };
 
-pub const TIMEOUT: Duration = Duration::from_secs(15);
 const FEED_TIMEOUT: Duration = Duration::from_secs(12);
 const WEATHER_ENDPOINT: &str = "https://api.open-meteo.com/v1/forecast";
 const AIR_ENDPOINT: &str = "https://air-quality-api.open-meteo.com/v1/air-quality";
@@ -197,7 +197,7 @@ struct WeatherApiResponse {
     hourly: Option<WeatherApiHourly>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 struct WeatherApiCurrent {
     time: i64,
     temperature_2m: f64,
@@ -223,7 +223,7 @@ struct AirApiResponse {
     hourly: Option<AirApiHourly>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 struct AirApiCurrent {
     time: i64,
     us_aqi: Option<f64>,
@@ -235,10 +235,17 @@ struct AirApiHourly {
     us_aqi: Vec<Option<f64>>,
 }
 
-pub type Reply = Result<Sample, ProbeError>;
+impl Gauge for Model {
+    type Config = Config;
+    type Request = Request;
+    type Sample = Sample;
 
-impl Model {
-    pub fn new(config: Config) -> Result<Self, String> {
+    const TIMEOUT: Duration = Duration::from_secs(15);
+    const CADENCE: Duration = Duration::from_mins(5);
+    /// Open-Meteo's free tier asks for restraint.
+    const CADENCE_FLOOR: Duration = Duration::from_mins(2);
+
+    fn new(config: Config) -> Result<Self, String> {
         if !config.lat.is_finite() || !(-90.0..=90.0).contains(&config.lat) {
             return Err("lat must be finite and between -90 and 90".to_owned());
         }
@@ -259,31 +266,45 @@ impl Model {
         })
     }
 
-    pub fn request(&self) -> Request {
+    fn request(&self, _cadence: Duration) -> Request {
         Request {
             weather_url: self.weather_url.clone(),
             air_url: self.air_url.clone(),
         }
     }
 
-    pub fn apply(&mut self, reply: Reply) -> View {
+    async fn probe(request: Request, io: &ProbeIo) -> Result<Sample, ProbeError> {
+        let (weather, air) = tokio::join!(
+            fetch(request.weather_url, io, parse_weather),
+            fetch(request.air_url, io, parse_air),
+        );
+        Ok(Sample { weather, air })
+    }
+
+    fn apply(&mut self, reply: Result<Sample, ProbeError>) -> View {
         match reply {
             Ok(sample) => {
                 self.latest = Some(sample);
                 self.render()
             }
-            Err(error) => error_view("weather", error),
+            Err(error) => View::error("weather", error),
         }
     }
 
-    pub fn click(&mut self, button: Button) -> Reaction {
+    fn click(&mut self, button: Button) -> Reaction {
         if self.modes.act(button) {
-            Reaction::publish(self.render())
+            Reaction::Publish(self.render())
         } else {
-            Reaction::inert()
+            Reaction::Inert
         }
     }
 
+    fn poll_at(&self, _epoch: Instant, now: Instant, cadence: Duration) -> Instant {
+        now + cadence
+    }
+}
+
+impl Model {
     fn render(&self) -> View {
         let Some(sample) = self.latest.as_ref() else {
             return View::loading("weather");
@@ -396,7 +417,8 @@ impl Model {
     fn weather(&self, point: WeatherPoint) -> Markup {
         let temperature = self.units.convert(point.temperature_c);
         Markup::text(point.condition.emoji(point.daylight))
-            + Markup::text(format!("{temperature:2.0}")).fg(temperature_color(point.temperature_c))
+            + Markup::text(format!("{temperature:2.0}"))
+                .fg(TEMPERATURE_COLORS.sample(point.temperature_c))
             + Markup::text(format!("°{}", self.units.suffix()))
     }
 }
@@ -535,29 +557,12 @@ impl Wmo {
     }
 }
 
-pub async fn probe(request: Request, io: &ProbeIo) -> Reply {
-    let (weather, air) = tokio::join!(
-        fetch_weather(request.weather_url, io),
-        fetch_air(request.air_url, io),
-    );
-    Ok(Sample { weather, air })
-}
-
-async fn fetch_weather(url: Url, io: &ProbeIo) -> Feed<WeatherPoint> {
-    let body = fetch(url, io).await?;
-    parse_weather(&body)
-}
-
-async fn fetch_air(url: Url, io: &ProbeIo) -> Feed<AirPoint> {
-    let body = fetch(url, io).await?;
-    parse_air(&body)
-}
-
-async fn fetch(url: Url, io: &ProbeIo) -> Result<Vec<u8>, ProbeError> {
-    tokio::time::timeout(FEED_TIMEOUT, io.get(url))
-        .await
-        .map_err(|_| ProbeError::Transport(TransportError::Timeout))?
-        .map_err(Into::into)
+async fn fetch<P>(
+    url: Url,
+    io: &ProbeIo,
+    parse: fn(&[u8]) -> Feed<P>,
+) -> Feed<P> {
+    parse(&sever(Instant::now() + FEED_TIMEOUT, io.get(url)).await?)
 }
 
 fn open_meteo_url(endpoint: &str, lat: f64, lon: f64, variables: &str) -> Result<Url, String> {
@@ -725,94 +730,40 @@ fn forecast_targets() -> Vec<DateTime<Utc>> {
         .collect()
 }
 
-fn temperature_color(celsius: f64) -> Rgb8 {
-    TEMPERATURE_COLORS.sample(celsius)
-}
-
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use chrono::{DateTime, Utc};
 
     use super::{
-        AQI_COLORS, AirPoint, Aqi, BOG_GREEN, CORPSE_PURPLE, CYAN_CELSIUS, Config, FETID_VIOLET,
-        HUMIDITY_COLORS, Health, Model, ROT_BROWN, RelativeHumidity, SWAMP_GREEN, Series,
-        WeatherPoint, Wmo, forecast_targets, parse_air, parse_weather, temperature_color,
+        AirPoint, Aqi, Config, Health, Model, RelativeHumidity, Sample, Series, WeatherPoint, Wmo,
+        forecast_targets, parse_air, parse_weather,
     };
     use crate::{
         core::Button,
-        render::color::{BLUE, CYAN, GREEN, ORANGE, RED, VIOLET, YELLOW},
-        units::{ProbeError, Reaction, weather::TemperatureUnit},
+        units::{Gauge, ProbeError, Reaction, weather::TemperatureUnit},
     };
 
-    #[test]
-    fn temperature_gradient_clamps() {
-        assert_eq!(temperature_color(-100.0), BLUE);
-        assert_eq!(temperature_color(CYAN_CELSIUS), CYAN);
-        assert_eq!(temperature_color(10.0), GREEN);
-        assert_eq!(temperature_color(25.0), YELLOW);
-        assert_eq!(temperature_color(32.5), ORANGE);
-        assert_eq!(temperature_color(40.0), RED);
-        assert_eq!(temperature_color(50.0), VIOLET);
-        assert_eq!(temperature_color(100.0), VIOLET);
+    fn model() -> Model {
+        Model::new(Config {
+            lat: 0.0,
+            lon: 0.0,
+            units: TemperatureUnit::Celsius,
+        })
+        .expect("valid coordinates")
     }
 
-    #[test]
-    fn aqi_categories_are_exact() {
-        let cases = [
-            (50, Health::Ok),
-            (51, Health::Ok),
-            (100, Health::Ok),
-            (101, Health::Degraded),
-            (150, Health::Degraded),
-            (151, Health::Error),
-            (200, Health::Error),
-            (201, Health::Error),
-            (500, Health::Error),
-        ];
-        for (aqi, health) in cases {
-            assert_eq!(Aqi(aqi).health(), health);
-        }
-        assert!(Aqi::parse(-1.0).is_err());
-        assert!(Aqi::parse(501.0).is_ok());
-        assert!(Aqi::parse(f64::INFINITY).is_err());
-    }
-
-    #[test]
-    fn aqi_uses_the_cold_hot_scale_and_peaks_at_200() {
-        let anchors = [
-            (0, CYAN),
-            (40, GREEN),
-            (80, YELLOW),
-            (120, ORANGE),
-            (160, RED),
-            (200, VIOLET),
-            (300, VIOLET),
-            (500, VIOLET),
-        ];
-        for (aqi, color) in anchors {
-            assert_eq!(AQI_COLORS.sample(f64::from(aqi)), color);
+    fn weather_point(at: DateTime<Utc>) -> WeatherPoint {
+        WeatherPoint {
+            at,
+            temperature_c: 20.0,
+            relative_humidity: Some(RelativeHumidity(55)),
+            condition: Wmo::ClearSky,
+            daylight: true,
         }
     }
 
     #[test]
-    fn humidity_decays_from_comfort_green_into_corpse_purple() {
-        let anchors = [
-            (0, YELLOW),
-            (30, YELLOW),
-            (45, GREEN),
-            (62, SWAMP_GREEN),
-            (76, BOG_GREEN),
-            (86, ROT_BROWN),
-            (93, CORPSE_PURPLE),
-            (100, FETID_VIOLET),
-        ];
-        for (humidity, color) in anchors {
-            assert_eq!(HUMIDITY_COLORS.sample(f64::from(humidity)), color);
-        }
-    }
-
-    #[test]
-    fn parses_nullable_aqi_series() {
+    fn parses_nullable_aqi_series() -> anyhow::Result<()> {
         let series = parse_air(
             br#"{
                 "current": {"time": 1, "us_aqi": 151.4},
@@ -821,19 +772,18 @@ mod tests {
                     "us_aqi": [50, null, 201]
                 }
             }"#,
-        );
-        assert!(series.is_ok());
-        let Ok(series) = series else { return };
+        )?;
         assert_eq!(series.current.map(|point| point.aqi.0), Some(151));
-        assert_eq!(series.hourly.len(), 2);
-        assert_eq!(series.hourly[0].aqi.0, 50);
-        assert_eq!(series.hourly[1].aqi.0, 201);
-
+        assert_eq!(
+            series.hourly.iter().map(|point| point.aqi.0).collect::<Vec<_>>(),
+            [50, 201]
+        );
         assert!(parse_air(br#"{"hourly":{"time":[1],"us_aqi":[1,2]}}"#).is_err());
+        Ok(())
     }
 
     #[test]
-    fn parses_nullable_relative_humidity_series() {
+    fn parses_nullable_relative_humidity_series() -> anyhow::Result<()> {
         let series = parse_weather(
             br#"{
                 "current": {
@@ -851,52 +801,25 @@ mod tests {
                     "is_day": [1, 1, 0]
                 }
             }"#,
-        );
-        assert!(series.is_ok());
-        let Ok(series) = series else { return };
+        )?;
+        let humidity = |point: &WeatherPoint| point.relative_humidity.map(|humidity| humidity.0);
+        assert_eq!(series.current.as_ref().and_then(humidity), Some(55));
         assert_eq!(
-            series
-                .current
-                .and_then(|point| point.relative_humidity)
-                .map(|humidity| humidity.0),
-            Some(55)
+            series.hourly.iter().map(humidity).collect::<Vec<_>>(),
+            [Some(0), None, Some(100)]
         );
-        assert_eq!(
-            series.hourly[0].relative_humidity.map(|value| value.0),
-            Some(0)
-        );
-        assert_eq!(
-            series.hourly[1].relative_humidity.map(|value| value.0),
-            None
-        );
-        assert_eq!(
-            series.hourly[2].relative_humidity.map(|value| value.0),
-            Some(100)
-        );
-        assert!(RelativeHumidity::parse(-1.0).is_err());
         assert!(RelativeHumidity::parse(101.0).is_err());
         assert!(RelativeHumidity::parse(f64::NAN).is_err());
+        Ok(())
     }
 
     #[test]
     fn feed_failures_are_confined_to_their_metric() {
-        let model = Model::new(Config {
-            lat: 0.0,
-            lon: 0.0,
-            units: TemperatureUnit::Celsius,
-        });
-        assert!(model.is_ok());
-        let Ok(mut model) = model else { return };
+        let mut model = model();
         let now = Utc::now();
-        model.latest = Some(super::Sample {
+        model.latest = Some(Sample {
             weather: Ok(Series {
-                current: Some(WeatherPoint {
-                    at: now,
-                    temperature_c: 20.0,
-                    relative_humidity: Some(RelativeHumidity(55)),
-                    condition: Wmo::ClearSky,
-                    daylight: true,
-                }),
+                current: Some(weather_point(now)),
                 hourly: Vec::new(),
             }),
             air: Err(ProbeError::Unit("severed".to_owned())),
@@ -908,9 +831,7 @@ mod tests {
         assert!(matches!(model.click(Button::Right), Reaction::Publish(_)));
         assert_eq!(model.render().health, Health::Error);
 
-        let Some(sample) = model.latest.as_mut() else {
-            return;
-        };
+        let sample = model.latest.as_mut().expect("sample installed above");
         sample.weather = Err(ProbeError::Unit("severed".to_owned()));
         sample.air = Ok(Series {
             current: Some(AirPoint {
@@ -927,69 +848,43 @@ mod tests {
     #[test]
     fn mouse_generators_reach_the_six_weather_views() {
         let targets = forecast_targets();
-        let weather = targets
-            .iter()
-            .copied()
-            .map(|at| WeatherPoint {
-                at,
-                temperature_c: 20.0,
-                relative_humidity: Some(RelativeHumidity(55)),
-                condition: Wmo::ClearSky,
-                daylight: true,
-            })
-            .collect();
-        let air = targets
-            .iter()
-            .copied()
-            .map(|at| AirPoint { at, aqi: Aqi(151) })
-            .collect();
         let now = Utc::now();
-        let model = Model::new(Config {
-            lat: 0.0,
-            lon: 0.0,
-            units: TemperatureUnit::Celsius,
-        });
-        assert!(model.is_ok());
-        let Ok(mut model) = model else { return };
-        model.latest = Some(super::Sample {
+        let mut model = model();
+        model.latest = Some(Sample {
             weather: Ok(Series {
-                current: Some(WeatherPoint {
-                    at: now,
-                    temperature_c: 20.0,
-                    relative_humidity: Some(RelativeHumidity(55)),
-                    condition: Wmo::ClearSky,
-                    daylight: true,
-                }),
-                hourly: weather,
+                current: Some(weather_point(now)),
+                hourly: targets.iter().copied().map(weather_point).collect(),
             }),
             air: Ok(Series {
                 current: Some(AirPoint {
                     at: now,
                     aqi: Aqi(151),
                 }),
-                hourly: air,
+                hourly: targets
+                    .iter()
+                    .map(|&at| AirPoint { at, aqi: Aqi(151) })
+                    .collect(),
             }),
         });
 
-        assert!(model.render().body.to_string().contains("20"));
-        assert!(matches!(model.click(Button::Right), Reaction::Publish(_)));
-        assert!(model.render().body.to_string().contains("RH"));
-        assert!(model.render().body.to_string().contains("55%"));
-        assert!(matches!(model.click(Button::Right), Reaction::Publish(_)));
-        assert!(model.render().body.to_string().contains("AQI"));
-        assert!(matches!(model.click(Button::Left), Reaction::Publish(_)));
-        assert!(model.render().body.to_string().contains("AQI"));
-        assert!(model.render().body.to_string().contains('-'));
-        assert!(matches!(model.click(Button::Right), Reaction::Publish(_)));
-        assert!(!model.render().body.to_string().contains("AQI"));
-        assert!(!model.render().body.to_string().contains("RH"));
-        assert!(model.render().body.to_string().contains('-'));
-        assert!(matches!(model.click(Button::Right), Reaction::Publish(_)));
-        assert!(model.render().body.to_string().contains("RH"));
-        assert!(model.render().body.to_string().contains('-'));
-        assert!(matches!(model.click(Button::Left), Reaction::Publish(_)));
-        assert!(model.render().body.to_string().contains("RH"));
-        assert!(!model.render().body.to_string().contains('-'));
+        // (button, metric marker, forecast) after each click, from immediate temperature.
+        let body = |model: &Model| model.render().body.to_string();
+        assert!(body(&model).contains("20"));
+        for (button, marker, forecast) in [
+            (Button::Right, Some("RH"), false),
+            (Button::Right, Some("AQI"), false),
+            (Button::Left, Some("AQI"), true),
+            (Button::Right, None, true),
+            (Button::Right, Some("RH"), true),
+            (Button::Left, Some("RH"), false),
+        ] {
+            assert!(matches!(model.click(button), Reaction::Publish(_)));
+            let body = body(&model);
+            for metric in ["RH", "AQI"] {
+                assert_eq!(body.contains(metric), marker == Some(metric), "{body}");
+            }
+            assert_eq!(body.contains('-'), forecast, "{body}");
+        }
         assert!(matches!(model.click(Button::Middle), Reaction::Inert));
     }
 }

@@ -13,10 +13,9 @@ use crate::{
     display::{color_by_percent, color_by_thresholds},
     probe_io::{ProbeIo, TransportError},
     render::markup::Markup,
-    units::{Persistent, Posture, ProbeError, Reaction, error_view},
+    units::{Gauge, Persistent, Posture, ProbeError, Reaction},
 };
 
-pub const TIMEOUT: Duration = Duration::from_secs(5);
 const INSPECTION: Duration = Duration::from_secs(30);
 
 cycle!(
@@ -36,12 +35,12 @@ pub struct Model {
 }
 
 impl Persistent for Model {
-    fn posture(&self) -> Posture {
-        Posture::from_cycle(&if self.inspection_until.is_some() {
+    fn posture(&self) -> Option<Posture> {
+        Some(Posture::from_cycle(&if self.inspection_until.is_some() {
             Mode::WorstProcess
         } else {
             Mode::Totals
-        })
+        }))
     }
 
     fn restore(&mut self, posture: &Posture) -> bool {
@@ -73,36 +72,49 @@ pub enum Sample {
     },
 }
 
-pub type Reply = Result<Sample, ProbeError>;
+impl Gauge for Model {
+    type Config = Config;
+    type Request = Request;
+    type Sample = Sample;
 
-impl Model {
-    pub const fn new(_config: Config) -> Self {
-        Self {
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn new(Config {}: Config) -> Result<Self, String> {
+        Ok(Self {
             inspection_until: None,
-        }
+        })
     }
 
-    pub const fn request(&self) -> Request {
+    fn request(&self, _cadence: Duration) -> Request {
         match self.inspection_until {
             None => Request::Totals,
             Some(_) => Request::WorstProcess,
         }
     }
 
-    pub const fn expires_at(&self) -> Option<Instant> {
-        self.inspection_until
+    async fn probe(request: Request, io: &ProbeIo) -> Result<Sample, ProbeError> {
+        io.blocking(move || {
+            let meminfo = fs::read("/proc/meminfo").map_err(TransportError::from)?;
+            let (used_bytes, total_bytes) = memory_totals(&meminfo)?;
+            Ok(match request {
+                Request::Totals => Sample::Totals {
+                    used_bytes,
+                    total_bytes,
+                },
+                Request::WorstProcess => {
+                    let (name, rss_bytes) = worst_process(Path::new("/proc"))?;
+                    Sample::WorstProcess {
+                        name,
+                        rss_bytes,
+                        total_bytes,
+                    }
+                }
+            })
+        })
+        .await?
     }
 
-    pub fn expire(&mut self, now: Instant) -> Reaction {
-        if self.inspection_until.is_some_and(|until| until <= now) {
-            self.inspection_until = None;
-            Reaction::refresh()
-        } else {
-            Reaction::inert()
-        }
-    }
-
-    pub fn apply(reply: Reply) -> View {
+    fn apply(&mut self, reply: Result<Sample, ProbeError>) -> View {
         match reply {
             Ok(Sample::Totals {
                 used_bytes,
@@ -141,39 +153,30 @@ impl Model {
                         ),
                 )
             }
-            Err(error) => error_view("mem", error),
+            Err(error) => View::error("mem", error),
         }
     }
 
-    pub fn click(&mut self, _button: Button) -> Reaction {
+    fn click(&mut self, _button: Button) -> Reaction {
         self.inspection_until = self
             .inspection_until
             .is_none()
             .then(|| Instant::now() + INSPECTION);
-        Reaction::refresh()
+        Reaction::Refresh
     }
-}
 
-pub async fn probe(request: Request, io: &ProbeIo) -> Reply {
-    io.blocking(move || {
-        let meminfo = fs::read("/proc/meminfo").map_err(TransportError::from)?;
-        let (used_bytes, total_bytes) = memory_totals(&meminfo)?;
-        Ok(match request {
-            Request::Totals => Sample::Totals {
-                used_bytes,
-                total_bytes,
-            },
-            Request::WorstProcess => {
-                let (name, rss_bytes) = worst_process(Path::new("/proc"))?;
-                Sample::WorstProcess {
-                    name,
-                    rss_bytes,
-                    total_bytes,
-                }
-            }
-        })
-    })
-    .await?
+    fn expires_at(&self) -> Option<Instant> {
+        self.inspection_until
+    }
+
+    fn expire(&mut self, now: Instant) -> Reaction {
+        if self.inspection_until.is_some_and(|until| until <= now) {
+            self.inspection_until = None;
+            Reaction::Refresh
+        } else {
+            Reaction::Inert
+        }
+    }
 }
 
 fn memory_totals(meminfo: &[u8]) -> Result<(u64, u64), ProbeError> {

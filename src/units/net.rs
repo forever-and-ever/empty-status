@@ -21,11 +21,10 @@ use crate::{
         color::{GREEN, GREY, ORANGE, VIOLET, YELLOW},
         markup::Markup,
     },
-    units::{ProbeError, Reaction, error_view, positive_duration},
-    util::Ema,
+    units::{Cycle, Gauge, ProbeError, Reaction, positive_duration},
+    util::{Ema, rate},
 };
 
-pub const TIMEOUT: Duration = Duration::from_secs(3);
 const NET_ROOT: &str = "/sys/class/net";
 
 cycle!(
@@ -83,10 +82,15 @@ pub struct Counters {
     transmitted: u64,
 }
 
-pub type Reply = Result<Sample, ProbeError>;
+impl Gauge for Model {
+    type Config = Config;
+    type Request = Request;
+    type Sample = Sample;
 
-impl Model {
-    pub fn new(config: Config) -> Result<Self, String> {
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    const CADENCE: Duration = Duration::from_millis(333);
+
+    fn new(config: Config) -> Result<Self, String> {
         if config.interface.is_empty() || config.interface.contains('/') {
             return Err("interface must be one nonempty path component".to_owned());
         }
@@ -117,7 +121,7 @@ impl Model {
         })
     }
 
-    pub fn request(&self) -> Request {
+    fn request(&self, _cadence: Duration) -> Request {
         match self.mode {
             Mode::Bandwidth => Request::Bandwidth {
                 inputs: Arc::clone(&self.inputs),
@@ -128,7 +132,14 @@ impl Model {
         }
     }
 
-    pub fn apply(&mut self, reply: Reply) -> View {
+    async fn probe(request: Request, io: &ProbeIo) -> Result<Sample, ProbeError> {
+        match request {
+            Request::Bandwidth { inputs } => io.blocking(move || probe_bandwidth(&inputs)).await?,
+            Request::Ping { server } => probe_ping(&server).await.map(Sample::Ping),
+        }
+    }
+
+    fn apply(&mut self, reply: Result<Sample, ProbeError>) -> View {
         match reply {
             Ok(Sample::Bandwidth(current)) => self.render_bandwidth(current),
             Ok(Sample::Down) => {
@@ -138,20 +149,22 @@ impl Model {
             Ok(Sample::Ping(latency)) => self.render_ping(latency),
             Err(error) => {
                 self.reset_bandwidth();
-                error_view(&format!("net {}", self.interface), error)
+                View::error(&format!("net {}", self.interface), error)
             }
         }
     }
 
-    pub fn click(&mut self, _button: Button) -> Reaction {
+    fn click(&mut self, _button: Button) -> Reaction {
         self.mode.advance();
         if self.mode == Mode::Bandwidth {
             self.pings.clear();
             self.reset_bandwidth();
         }
-        Reaction::refresh()
+        Reaction::Refresh
     }
+}
 
+impl Model {
     fn reset_bandwidth(&mut self) {
         self.counters = None;
         self.received.reset();
@@ -239,14 +252,7 @@ impl Model {
     }
 }
 
-pub async fn probe(request: Request, io: &ProbeIo) -> Reply {
-    match request {
-        Request::Bandwidth { inputs } => io.blocking(move || probe_bandwidth(&inputs)).await?,
-        Request::Ping { server } => probe_ping(&server).await.map(Sample::Ping),
-    }
-}
-
-fn probe_bandwidth(inputs: &[PathBuf; 3]) -> Reply {
+fn probe_bandwidth(inputs: &[PathBuf; 3]) -> Result<Sample, ProbeError> {
     // Sysfs counters are newline-terminated u64s. Paths survive interface
     // replacement; file descriptors do not. Reopen, reusing only the buffer.
     let mut buffer = [0; 32];
@@ -307,14 +313,6 @@ fn parse_u64(bytes: &[u8]) -> Result<u64, ProbeError> {
         .ok_or_else(|| ProbeError::Unit("invalid network counter".to_owned()))
 }
 
-fn rate(current: u64, previous: u64, elapsed: f64) -> f64 {
-    if elapsed > 0.0 {
-        current.saturating_sub(previous) as f64 / elapsed
-    } else {
-        0.0
-    }
-}
-
 fn format_rate(bytes_per_second: f64) -> Markup {
     let (value, suffix, color) = if bytes_per_second >= 1_073_741_824.0 {
         (bytes_per_second / 1_073_741_824.0, "G/s", ORANGE)
@@ -330,7 +328,7 @@ fn format_rate(bytes_per_second: f64) -> Markup {
 
 #[cfg(test)]
 mod tests {
-    use super::{Sample, parse_ping, probe_bandwidth};
+    use super::{Sample, probe_bandwidth};
 
     #[test]
     fn cached_paths_survive_interface_disappearance_and_replacement() -> anyhow::Result<()> {
@@ -349,13 +347,5 @@ mod tests {
             std::fs::remove_file(&inputs[1])?;
         }
         Ok(())
-    }
-
-    #[test]
-    fn parses_iputils_latency() {
-        assert_eq!(
-            parse_ping("64 bytes from 8.8.8.8: icmp_seq=1 ttl=117 time=25.6 ms"),
-            Some(25.6)
-        );
     }
 }

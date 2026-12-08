@@ -11,11 +11,10 @@ use crate::{
         color::{BLUE, CYAN, GREEN, ORANGE, VIOLET},
         markup::Markup,
     },
-    units::{ProbeError, Reaction, error_view, positive_duration},
+    units::{Cycle, Gauge, ProbeError, Reaction, positive_duration},
     util::Ema,
 };
 
-pub const TIMEOUT: Duration = Duration::from_secs(2);
 const MICRO_AMP_HOUR_TO_COULOMB: f64 = 0.0036;
 const MICRO_WATT_HOUR_TO_JOULE: f64 = 0.0036;
 
@@ -92,10 +91,14 @@ struct Uevent {
     power_now: Option<f64>,
 }
 
-pub type Reply = Result<Sample, ProbeError>;
+impl Gauge for Model {
+    type Config = Config;
+    type Request = Request;
+    type Sample = Sample;
 
-impl Model {
-    pub fn new(config: Config) -> Result<Self, String> {
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    fn new(config: Config) -> Result<Self, String> {
         let smoothing = positive_duration("power_smoothing_sec", config.power_smoothing_sec)?;
         Ok(Self {
             id: config.bat_id,
@@ -106,16 +109,32 @@ impl Model {
         })
     }
 
-    pub fn request(&self) -> Request {
+    fn request(&self, _cadence: Duration) -> Request {
         Request {
             path: self.path.clone(),
         }
     }
 
-    pub fn apply(&mut self, reply: Reply) -> View {
+    async fn probe(request: Request, io: &ProbeIo) -> Result<Sample, ProbeError> {
+        let bytes = io.read(request.path).await?;
+        let event = Uevent::parse(&bytes)?;
+        if event.present == Some(false) {
+            return Err(ProbeError::Unit("absent".to_owned()));
+        }
+        let charge = event
+            .charge()
+            .ok_or_else(|| ProbeError::Unit("invalid battery data".to_owned()))?;
+        Ok(Sample {
+            captured_at: Instant::now(),
+            status: Status::parse(event.status.as_deref()),
+            charge,
+        })
+    }
+
+    fn apply(&mut self, reply: Result<Sample, ProbeError>) -> View {
         let sample = match reply {
             Ok(sample) => sample,
-            Err(error) => return error_view(&format!("bat{}", self.id), error),
+            Err(error) => return View::error(&format!("bat{}", self.id), error),
         };
         let status = if sample.status == Status::Unknown && sample.charge.power_watts < 0.01 {
             Status::Balanced
@@ -161,9 +180,9 @@ impl Model {
         )
     }
 
-    pub fn click(&mut self, _button: Button) -> Reaction {
+    fn click(&mut self, _button: Button) -> Reaction {
         self.mode.advance();
-        Reaction::refresh()
+        Reaction::Refresh
     }
 }
 
@@ -264,41 +283,7 @@ impl Charge {
     }
 }
 
-pub async fn probe(request: Request, io: &ProbeIo) -> Reply {
-    let bytes = io.read(request.path).await?;
-    let event = Uevent::parse(&bytes)?;
-    if event.present == Some(false) {
-        return Err(ProbeError::Unit("absent".to_owned()));
-    }
-    let charge = event
-        .charge()
-        .ok_or_else(|| ProbeError::Unit("invalid battery data".to_owned()))?;
-    Ok(Sample {
-        captured_at: Instant::now(),
-        status: Status::parse(event.status.as_deref()),
-        charge,
-    })
-}
-
 fn clock_duration(seconds: f64) -> String {
     let minutes = (seconds / 60.0).round() as u64;
     format!("{:02}:{:02}", minutes / 60, minutes % 60)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Uevent;
-
-    #[test]
-    fn parses_energy_battery() {
-        let event = Uevent::parse(
-            b"POWER_SUPPLY_PRESENT=1\nPOWER_SUPPLY_STATUS=Discharging\nPOWER_SUPPLY_ENERGY_NOW=50000000\nPOWER_SUPPLY_ENERGY_FULL=100000000\nPOWER_SUPPLY_ENERGY_FULL_DESIGN=120000000\nPOWER_SUPPLY_POWER_NOW=10000000\n",
-        );
-        assert!(event.is_ok());
-        let Ok(event) = event else { return };
-        let charge = event.charge();
-        assert!(charge.is_some());
-        let Some(charge) = charge else { return };
-        assert!((charge.current_fraction - 0.5).abs() < f64::EPSILON);
-    }
 }

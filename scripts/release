@@ -30,8 +30,9 @@ git tag --points-at HEAD | grep -Fqx "v$version" ||
     die "v$version does not tag HEAD"
 git tag -v "v$version" >/dev/null 2>&1 || die "v$version is not a valid signed tag"
 
-python3 scripts/check.py deep
+python3 check.py deep
 cargo audit --deny warnings
+cargo deny check
 cargo package --locked
 scripts/prove-runtime
 
