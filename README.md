@@ -141,8 +141,9 @@ Declare each quota provider as a table under its Quota unit:
 cycles the declared providers in that order; undeclared providers are never
 read. Subscription quota requires Codex 1337's shared app-server and its
 `codex quota --provider anthropic|openai` interface. Anthropic shows 5-hour and
-weekly quota for each account, less any window its plan lacks; OpenAI shows
-weekly quota. A subscription's `accounts` lists the accounts to show, in order,
+weekly quota for each account, less any window its plan lacks, plus a weekly box
+for each model with its own allowance, such as `[main fable 1w 62%]`; OpenAI
+shows weekly quota. A subscription's `accounts` lists the accounts to show, in order,
 by Codex nickname, email, or account ID, and unlisted accounts are never read;
 without it, every saved account appears. Boxes carry Codex's nickname, falling
 back to email and then account ID, so name accounts in Codex. Reads never

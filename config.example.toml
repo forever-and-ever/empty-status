@@ -81,6 +81,7 @@ codex_binary = "codex"
 # account. A selector Codex cannot resolve shows `unavailable`.
 [units.anthropic]
 # 5-hour and weekly boxes per account; a plan without a 5-hour limit has none.
+# Models with their own weekly allowance, such as Fable, add a box each.
 accounts = ["main", "alt"]
 
 [units.openai]

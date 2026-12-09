@@ -141,6 +141,9 @@ enum Refresh {
 #[derive(Debug)]
 struct Limit {
     account: Option<String>,
+    /// The one model a limit confines, as the provider labels it; usage also counts against
+    /// the unscoped limit of the same window.
+    model: Option<String>,
     window: Option<Window>,
     remaining: Quantity,
     resets_at: Option<i64>,
@@ -378,6 +381,7 @@ impl Subscription {
                     outage = outage.or(Some(error));
                     limits.extend(windows.iter().map(|&window| Limit {
                         account: Some(selector.to_owned()),
+                        model: None,
                         window: Some(window),
                         remaining: Quantity::Unavailable,
                         resets_at: None,
@@ -399,8 +403,15 @@ impl Subscription {
                 .chain([Duration::from_secs(account.retry_after_sec)])
                 .min();
             failed |= account.error.is_some();
-            for &window in windows {
-                let usage = account.window(window);
+            let fixed = windows
+                .iter()
+                .map(|&window| (None, window, account.window(window)));
+            // Model-scoped weeks exist only where the provider reports them.
+            let scoped = account
+                .seven_day_models
+                .iter()
+                .map(|scoped| (Some(scoped.model.to_lowercase()), Window::Week, Some(&scoped.window)));
+            for (model, window, usage) in fixed.chain(scoped) {
                 match (captured, usage) {
                     // A successful read without the window: the provider imposes no such limit.
                     (Some(_), None) => continue,
@@ -417,6 +428,7 @@ impl Subscription {
                 failed |= matches!(remaining, Quantity::Unavailable);
                 limits.push(Limit {
                     account: Some(account.label().to_owned()),
+                    model,
                     window: Some(window),
                     remaining,
                     resets_at: usage.and_then(|usage| usage.resets_at),
@@ -715,21 +727,22 @@ fn render_snapshot(snapshot: &Snapshot, facet: Facet) -> Markup {
 }
 
 fn render_remaining(limit: &Limit) -> Markup {
-    let account = limit
-        .account
-        .as_ref()
-        .map_or_else(Markup::empty, |name| Markup::text(format!("{name} ")));
     let window = limit.window.map_or_else(Markup::empty, |window| {
         Markup::text(window.label()).fg(GREY) + Markup::text(" ")
     });
-    Markup::bracketed(account + window + limit.remaining.markup())
+    Markup::bracketed(owner(limit) + window + limit.remaining.markup())
+}
+
+/// The account and model a limit belongs to, each followed by a space.
+fn owner(limit: &Limit) -> Markup {
+    [&limit.account, &limit.model]
+        .into_iter()
+        .flatten()
+        .map(|name| Markup::text(format!("{name} ")))
+        .fold(Markup::empty(), |owner, name| owner + name)
 }
 
 fn render_reset(limit: &Limit) -> Markup {
-    let account = limit
-        .account
-        .as_ref()
-        .map_or_else(Markup::empty, |name| Markup::text(format!("{name} ")));
     let window = limit.window.map_or("", Window::label);
     let reset = limit
         .resets_at
@@ -744,7 +757,7 @@ fn render_reset(limit: &Limit) -> Markup {
                 )
             },
         );
-    Markup::bracketed(account + Markup::text(format!("{window}@")).fg(GREY) + reset)
+    Markup::bracketed(owner(limit) + Markup::text(format!("{window}@")).fg(GREY) + reset)
 }
 
 async fn read_subscription(binary: &Path, subscription: Subscription, accounts: &Accounts) -> Feed {
@@ -905,6 +918,7 @@ impl OpenRouterEnvelope {
             refresh: Refresh::Cadence,
             limits: vec![Limit {
                 account: None,
+                model: None,
                 window: None,
                 remaining: Quantity::Dollars {
                     remaining: credits.total_credits - credits.total_usage,
@@ -929,6 +943,9 @@ struct QuotaAccount {
     nickname: Option<String>,
     five_hour: Option<QuotaWindow>,
     seven_day: Option<QuotaWindow>,
+    /// Absent from Codex builds that predate model-scoped weeks.
+    #[serde(default)]
+    seven_day_models: Vec<ModelWindow>,
     captured_at: Option<i64>,
     retry_after_sec: u64,
     error: Option<String>,
@@ -939,6 +956,13 @@ struct QuotaAccount {
 struct QuotaWindow {
     remaining_percent: f64,
     resets_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelWindow {
+    model: String,
+    #[serde(flatten)]
+    window: QuotaWindow,
 }
 
 /// A listed account: Codex's row, or the selector Codex could not read.
@@ -1030,6 +1054,7 @@ mod tests {
                 refresh: Refresh::Cadence,
                 limits: vec![Limit {
                     account: None,
+                    model: None,
                     window: Some(Window::Week),
                     remaining: Quantity::Unavailable,
                     resets_at: None,
@@ -1072,6 +1097,9 @@ mod tests {
                     "id": "a", "email": "a@example.com", "nickname": "main",
                     "fiveHour": {"remainingPercent": 0, "resetsAt": now.as_second() + 60},
                     "sevenDay": {"remainingPercent": 62, "resetsAt": null},
+                    "sevenDayModels": [
+                        {"model": "Fable", "remainingPercent": 12, "resetsAt": null}
+                    ],
                     "capturedAt": cached_at, "retryAfterSec": 900, "error": "HTTP 429"
                 },
                 {
@@ -1086,15 +1114,13 @@ mod tests {
         let weekly = Subscription::OpenAI
             .snapshot(rows()?, now)
             .map_err(anyhow::Error::msg)?;
-        assert_eq!(weekly.limits.len(), 2);
         assert!(
             weekly
                 .limits
                 .iter()
                 .all(|limit| matches!(limit.window, Some(Window::Week)))
         );
-        assert!(matches!(weekly.limits[0].remaining, Quantity::Percent(62)));
-        assert!(matches!(weekly.limits[1].remaining, Quantity::Percent(73)));
+        assert_eq!(weekly.limits.len(), 3);
         let mut reads = rows()?;
         reads.push(Err((
             "gone",
@@ -1105,34 +1131,34 @@ mod tests {
             .map_err(anyhow::Error::msg)?;
         // A hot cache read must neither re-age failed data nor inherit its longest cooldown.
         assert_eq!(snapshot.captured_at.as_second(), cached_at);
-        assert!(matches!(snapshot.limits[0].remaining, Quantity::Percent(0)));
-        assert!(matches!(
-            snapshot.limits[1].remaining,
-            Quantity::Percent(62)
-        ));
         assert!(snapshot.limits[0].resets_at.is_some());
-        // A successful read without a 5-hour window imposes no 5-hour limit.
-        assert!(matches!(
-            snapshot.limits[2].remaining,
-            Quantity::Percent(73)
-        ));
-        assert!(matches!(
-            snapshot.limits[3].remaining,
-            Quantity::Unavailable
-        ));
-        // Codex names each account; a selector it cannot resolve names itself.
+        // A successful read without a 5-hour window imposes no 5-hour limit; a model-scoped
+        // week follows its account's windows. Codex names each account; a selector it cannot
+        // resolve names itself and shows only the fixed windows.
         assert_eq!(
             snapshot
                 .limits
                 .iter()
-                .map(|limit| limit.account.as_deref())
+                .map(|limit| {
+                    let percent = match limit.remaining {
+                        Quantity::Percent(percent) => Some(percent),
+                        _ => None,
+                    };
+                    (
+                        limit.account.as_deref(),
+                        limit.model.as_deref(),
+                        limit.window.map(Window::label),
+                        percent,
+                    )
+                })
                 .collect::<Vec<_>>(),
             [
-                Some("main"),
-                Some("main"),
-                Some("b@example.com"),
-                Some("gone"),
-                Some("gone"),
+                (Some("main"), None, Some("5h"), Some(0)),
+                (Some("main"), None, Some("1w"), Some(62)),
+                (Some("main"), Some("fable"), Some("1w"), Some(12)),
+                (Some("b@example.com"), None, Some("1w"), Some(73)),
+                (Some("gone"), None, Some("5h"), None),
+                (Some("gone"), None, Some("1w"), None),
             ]
         );
         // Every read failing means the shared server is out; the last snapshot must survive.
@@ -1171,6 +1197,7 @@ mod tests {
         let now = Timestamp::now();
         let percent_limit = |window| Limit {
             account: None,
+            model: None,
             window: Some(window),
             remaining: Quantity::Percent(50),
             resets_at: Some(now.as_second() + 60),
@@ -1203,6 +1230,7 @@ mod tests {
                         refresh: Refresh::Cadence,
                         limits: vec![Limit {
                             account: None,
+                            model: None,
                             window: None,
                             remaining: Quantity::Dollars {
                                 remaining: 4.25,

@@ -52,13 +52,16 @@ provider with what its read requires: Anthropic or OpenAI with an account
 roster, or OpenRouter with a token file. Right click traverses sources in the
 fixed order anthropic, openai, openrouter; left click changes the projection
 without changing source. Every source returns the same canonical list of
-limits: an optional account label, an optional reset window, a unit-bearing
-remaining quantity, and an optional reset epoch. Anthropic supplies 5-hour and
-1-week percentages per account, OpenAI a weekly percentage per account, and
-OpenRouter an unwindowed U.S.-dollar balance. A window absent from an account's
-successful read is a limit the provider does not impose, as on plans without a
-5-hour limit, and has no box. Account failures remain visible without hiding
-successful accounts.
+limits: an optional account label, an optional model scope, an optional reset
+window, a unit-bearing remaining quantity, and an optional reset epoch.
+Anthropic supplies 5-hour and 1-week percentages per account, OpenAI a weekly
+percentage per account, and OpenRouter an unwindowed U.S.-dollar balance. A
+window absent from an account's successful read is a limit the provider does not
+impose, as on plans without a 5-hour limit, and has no box. A weekly allowance
+confined to one model, such as Anthropic's Fable allowance, follows its account's
+windows as a model-scoped 1-week limit; its usage also counts against the
+account's week. Account failures remain visible without hiding successful
+accounts.
 The reset projection renders `no reset` when a provider has no window.
 The border reports only the selected provider: fresh is neutral, stale is
 yellow, and missing or expired is red. Middle click requests fresh data without
