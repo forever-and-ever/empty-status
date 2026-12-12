@@ -1,7 +1,5 @@
 #![cfg(target_os = "linux")]
 
-use std::fs::OpenOptions;
-
 mod config;
 mod core;
 mod display;
@@ -13,6 +11,7 @@ mod units;
 mod util;
 
 use anyhow::Result;
+use tempfile::NamedTempFile;
 use tracing::{info, level_filters::LevelFilter};
 use tracing_appender::non_blocking;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -21,11 +20,9 @@ fn init_file_logger() -> Option<non_blocking::WorkerGuard> {
     let path = xdg::BaseDirectories::with_prefix("empty-status")
         .place_state_file("last.log")
         .ok()?;
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(path)
+    let file = NamedTempFile::new_in(path.parent()?)
+        .ok()?
+        .persist(path)
         .ok()?;
     let (writer, guard) = non_blocking(file);
     let filter = EnvFilter::builder()

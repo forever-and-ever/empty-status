@@ -87,6 +87,10 @@ def load_gate() -> Gate:
 
 
 def run(name: str, command: Command) -> None:
+    if command[:2] == ("cargo", "fmt"):
+        # rustfmt cannot discover the modules declared by units!.
+        units = sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / "src/units").glob("*.rs"))
+        command = (*command, "--", *units)
     print(f"[check] {name}: {' '.join(command)}", flush=True)
     if code := subprocess.run(command, cwd=ROOT, check=False).returncode:
         raise SystemExit(code)

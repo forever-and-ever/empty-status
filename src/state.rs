@@ -1,15 +1,15 @@
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    fs::{self, File},
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 use xdg::BaseDirectories;
 
-use crate::units::Posture;
+use crate::{probe_io::read_bounded, units::Posture};
 
 const PREFIX: &str = "empty-status";
 const FILE: &str = "posture.json";
@@ -23,9 +23,9 @@ pub struct SlotIdentity(u128);
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Ledger {
+struct Ledger<P> {
     version: u8,
-    postures: BTreeMap<String, Posture>,
+    postures: P,
 }
 
 #[derive(Debug)]
@@ -96,7 +96,7 @@ impl Store {
 }
 
 fn load(path: &Path) -> BTreeMap<String, Posture> {
-    let bytes = match read_bounded(path) {
+    let bytes = match read_bounded(path, MAX_BYTES) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return BTreeMap::new(),
         Err(error) => {
@@ -104,7 +104,7 @@ fn load(path: &Path) -> BTreeMap<String, Posture> {
             return BTreeMap::new();
         }
     };
-    let ledger = match serde_json::from_slice::<Ledger>(&bytes) {
+    let ledger = match serde_json::from_slice::<Ledger<_>>(&bytes) {
         Ok(ledger) => ledger,
         Err(error) => {
             tracing::warn!(%error, path = %path.display(), "invalid posture; using defaults");
@@ -123,21 +123,6 @@ fn load(path: &Path) -> BTreeMap<String, Posture> {
     }
 }
 
-fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_BYTES {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "posture file exceeds 64 KiB",
-        ))
-    } else {
-        Ok(bytes)
-    }
-}
-
 fn persist(path: &Path, postures: &BTreeMap<String, Posture>) -> io::Result<()> {
     let parent = path
         .parent()
@@ -145,31 +130,20 @@ fn persist(path: &Path, postures: &BTreeMap<String, Posture>) -> io::Result<()> 
     fs::create_dir_all(parent)?;
     let payload = serde_json::to_vec(&Ledger {
         version: VERSION,
-        postures: postures.clone(),
+        postures,
     })
     .map_err(io::Error::other)?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("posture.json");
-    let temporary = parent.join(format!(".{name}.{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        File::open(parent)?.sync_all()
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
+    if payload.len() as u64 > MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "posture exceeds 64 KiB",
+        ));
     }
-    result
+    let mut temporary = NamedTempFile::new_in(parent)?;
+    temporary.write_all(&payload)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path)?;
+    File::open(parent)?.sync_all()
 }
 
 #[cfg(test)]

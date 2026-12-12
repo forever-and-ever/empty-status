@@ -1,11 +1,41 @@
 use std::{
     fmt,
+    fs::File,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
 use reqwest::Url;
+use rustix::fs::{Mode, OFlags, open};
+
+const MAX_FILE_BYTES: u64 = 16 * 1024;
+const MAX_RESPONSE_BYTES: usize = 1 << 20;
+
+/// A FIFO in place of a state file or token must not block startup or consume a worker.
+pub fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let file = File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds {limit} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
 
 struct AbortOnDrop(tokio::task::AbortHandle);
 
@@ -41,8 +71,14 @@ impl fmt::Display for TransportError {
 
 impl std::error::Error for TransportError {}
 
-impl From<std::io::Error> for TransportError {
-    fn from(error: std::io::Error) -> Self {
+impl From<reqwest::Error> for TransportError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Message(error.without_url().to_string())
+    }
+}
+
+impl From<io::Error> for TransportError {
+    fn from(error: io::Error) -> Self {
         Self::Message(error.to_string())
     }
 }
@@ -57,14 +93,13 @@ impl ProbeIo {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("empty-status/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|error| TransportError::Message(error.to_string()))?;
+            .build()?;
         Ok(Arc::new(Self { client }))
     }
 
     pub async fn read(&self, path: impl AsRef<Path>) -> Result<Vec<u8>, TransportError> {
         let path = path.as_ref().to_owned();
-        self.blocking(move || std::fs::read(path))
+        self.blocking(move || read_bounded(&path, MAX_FILE_BYTES))
             .await?
             .map_err(Into::into)
     }
@@ -77,20 +112,15 @@ impl ProbeIo {
     }
 
     pub async fn get(&self, url: Url) -> Result<Vec<u8>, TransportError> {
-        tracing::debug!(%url, "HTTP GET");
         self.execute(self.client.get(url)).await
     }
 
     pub async fn get_bearer(&self, url: Url, token: &str) -> Result<Vec<u8>, TransportError> {
-        tracing::debug!(%url, "authenticated HTTP GET");
         self.execute(self.client.get(url).bearer_auth(token)).await
     }
 
     async fn execute(&self, request: reqwest::RequestBuilder) -> Result<Vec<u8>, TransportError> {
-        let response = request
-            .send()
-            .await
-            .map_err(|error| TransportError::Message(error.to_string()))?;
+        let mut response = request.send().await.map_err(TransportError::from)?;
         let status = response.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             let delay = response
@@ -113,11 +143,16 @@ impl ProbeIo {
         if !status.is_success() {
             return Err(TransportError::Http(status.as_u16()));
         }
-        response
-            .bytes()
-            .await
-            .map(|body| body.to_vec())
-            .map_err(|error| TransportError::Message(error.to_string()))
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
+                return Err(TransportError::Message(
+                    "HTTP response exceeds 1 MiB".to_owned(),
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
     }
 
     pub async fn blocking<F, T>(&self, operation: F) -> Result<T, TransportError>

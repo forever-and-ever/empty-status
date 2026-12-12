@@ -183,7 +183,8 @@ deadline; accounts still cooling down remain cached. CLI failures and OpenRouter
 failures retry after 10 seconds, doubling up to 10 minutes; success resets the
 backoff. HTTP `Retry-After` can extend the wait. Middle click does not bypass
 deadlines. Failed requests retain the last successful sample without refreshing
-its timestamp. These are metadata requests, not inference.
+its timestamp. The border tracks the age of that sample even during a cooldown.
+These are metadata requests, not inference.
 
 The OpenRouter source reads a management key from the absolute `token_file`
 named in configuration. The key is reread for every probe and is never emitted
@@ -205,9 +206,9 @@ stdin. Memory totals read `/proc/meminfo` directly, and each network interface's
 carrier and counters are acquired together without rebuilding their paths.
 
 Interaction posture survives i3 and process restarts in
-`$XDG_STATE_HOME/empty-status/posture.json`. The process writes one bounded,
-per-session log to `$XDG_STATE_HOME/empty-status/last.log`; the file is
-truncated on startup. Missing or corrupt posture never blocks startup.
+`$XDG_STATE_HOME/empty-status/posture.json`. Missing or corrupt posture never
+blocks startup. Each session begins with a private, empty log at
+`$XDG_STATE_HOME/empty-status/last.log`.
 
 Weather performs network requests to Open-Meteo. Air-quality values use the
 CAMS ENSEMBLE forecast exposed by Open-Meteo and retain the EPA's U.S. AQI

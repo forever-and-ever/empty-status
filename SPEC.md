@@ -98,12 +98,12 @@ phases:
 - `Cutting`: exactly one probe exists. Each strike carries the slot revision at
   launch; a click that requests fresh data advances the revision.
 
-The reactor scans the small closed slot vector for the earliest probe or posture
+The reactor scans the small closed slot vector for the earliest probe or view
 expiry deadline. Expiry is independent of polling cadence and in-flight probes;
-it runs before processing a simultaneous completion or click. Like a mode click,
-it invalidates obsolete replies, requests a fresh sample, and persists posture.
-The reactor
-selects among that deadline, one probe completion, and one click line. Probe
+it runs before processing a simultaneous completion or click. Memory inspection
+expiry invalidates obsolete replies, requests a fresh sample, and persists
+posture. Quota expiry repaints the selected source's border without polling.
+The reactor selects among that deadline, one probe completion, and one click line. Probe
 tasks may complete concurrently across slots, but reducers run serially inside
 the reactor. Replies from an obsolete revision are discarded and immediately
 repolled, so a mode-changing click cannot flash a stale view. Task IDs are
@@ -160,12 +160,13 @@ cannot suppress AQI. Net ping mode executes one `ping -c 1 -W 1` child per poll
 and stores only a bounded ring of results.
 Quota probes due sources concurrently. A subscription source invokes
 `codex quota --provider anthropic|openai` once for every saved account or, given
-a roster, once per listed account with `--account=SELECTOR`. Roster children all
-start before the first is awaited and share one deadline; unlisted accounts are
-never requested. Both forms consume the same account/window schema without
-changing account selection. Subprocess output is bounded to 1 MiB and
-diagnostics to 4 KiB while reading. When every listed read fails, the source
-fails whole and keeps its last snapshot; otherwise an unreadable selector
+a roster, once per listed account with `--account=SELECTOR`. Roster children
+share one deadline. Their pipes drain concurrently, and results keep roster
+order. Unlisted accounts are never requested. Both forms consume the same
+account/window schema without changing account selection. Each subprocess
+response and HTTP body is bounded to 1 MiB while reading. Child stderr is
+discarded; the log reports the exit status. When every listed read fails, the
+source keeps its last snapshot; otherwise an unreadable selector
 renders `unavailable` under its own name. OpenRouter calls its authenticated
 credits endpoint with a management key read from the configured absolute token
 path.
@@ -202,8 +203,8 @@ bandwidth reads carrier and both byte counters in one blocking operation, with
 cached paths and one stack buffer. Files reopen on each sample so interface
 replacement does not strand cached descriptors; a down carrier skips counters.
 
-The process truncates its single `last.log` on startup. Logging therefore has a
-one-session disk bound rather than an append-only lifetime.
+The process replaces `last.log` with a private file on startup. Posture and log
+writes never truncate the target of an existing link.
 
 Codex's shared app-server owns subscription credentials, renewal, account-local
 quota caching, cooldowns, and account nicknames. The bar never reads

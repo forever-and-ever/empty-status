@@ -440,7 +440,9 @@ impl<P: Timed> Series<P> {
         self.hourly
             .iter()
             .min_by_key(|point| point.at().duration_since(target).abs())
-            .filter(|point| point.at().duration_since(target).abs() <= SignedDuration::from_mins(30))
+            .filter(|point| {
+                point.at().duration_since(target).abs() <= SignedDuration::from_mins(30)
+            })
             .copied()
     }
 }
@@ -557,11 +559,7 @@ impl Wmo {
     }
 }
 
-async fn fetch<P>(
-    url: Url,
-    io: &ProbeIo,
-    parse: fn(&[u8]) -> Feed<P>,
-) -> Feed<P> {
+async fn fetch<P>(url: Url, io: &ProbeIo, parse: fn(&[u8]) -> Feed<P>) -> Feed<P> {
     parse(&sever(Instant::now() + FEED_TIMEOUT, io.get(url)).await?)
 }
 
@@ -722,7 +720,10 @@ fn forecast_targets() -> Vec<Timestamp> {
         .filter_map(|step| {
             let total = start + step * STRIDE;
             let date = now.date().checked_add(i64::from(total / 24).days()).ok()?;
-            let local = date.at(total % 24, 0, 0, 0).to_zoned_datetime(now.time_zone().clone()).ok()?;
+            let local = date
+                .at(total % 24, 0, 0, 0)
+                .to_zoned_datetime(now.time_zone().clone())
+                .ok()?;
             Some(local.timestamp())
         })
         .collect()
@@ -773,7 +774,11 @@ mod tests {
         )?;
         assert_eq!(series.current.map(|point| point.aqi.0), Some(151));
         assert_eq!(
-            series.hourly.iter().map(|point| point.aqi.0).collect::<Vec<_>>(),
+            series
+                .hourly
+                .iter()
+                .map(|point| point.aqi.0)
+                .collect::<Vec<_>>(),
             [50, 201]
         );
         assert!(parse_air(br#"{"hourly":{"time":[1],"us_aqi":[1,2]}}"#).is_err());

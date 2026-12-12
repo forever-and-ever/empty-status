@@ -338,7 +338,7 @@ mod tests {
     use super::{Live, Pulse, Reactor, Slot, Strike, decode_click};
     use crate::{
         core::{Button, I3Click},
-        probe_io::ProbeIo,
+        probe_io::{ProbeIo, TransportError},
         state::Store,
         units::{Gauge, ProbeError, Reply, Request, Unit, mem, quota, time},
     };
@@ -402,20 +402,23 @@ mod tests {
         assert!(matches!(live(&mut reactor).pulse, Pulse::Sheathed { .. }));
         assert!(!reactor.slots[0].view.body.to_string().contains("stale"));
 
-        // Discarding an unchanged quota reply would discard its 429 cooldown too.
+        // Refreshing an identical in-flight quota probe must keep its provider cooldown.
         let config = toml::from_str("anthropic = {}").expect("valid config");
         live(&mut reactor).unit = Unit::Quota(quota::Model::new(config).expect("valid quota"));
         live(&mut reactor).pulse = Pulse::Cutting;
         assert!(!reactor.click(&click("Time::0", Button::Middle)));
-        assert_eq!(live(&mut reactor).revision, 1);
+        let cooldown = Duration::from_mins(15);
+        let earliest = tokio::time::Instant::now() + cooldown;
         assert!(reactor.settle(
             Strike {
                 slot: 0,
                 revision: 1
             },
-            Ok(Reply::Quota(Err(ProbeError::Unit("accepted".to_owned())))),
+            Ok(Reply::Quota(Err(ProbeError::Transport(
+                TransportError::RateLimited(cooldown)
+            )))),
         ));
-        assert!(reactor.slots[0].view.body.to_string().contains("accepted"));
+        assert!(reactor.next_deadline().is_some_and(|due| due >= earliest));
     }
 
     #[test]
